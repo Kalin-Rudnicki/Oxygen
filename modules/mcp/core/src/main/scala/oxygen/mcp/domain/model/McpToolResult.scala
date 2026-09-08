@@ -13,14 +13,7 @@ final case class McpToolResult(
     content: List[API.response.ContentBlock],
     structuredContent: Option[API.response.StructuredContent],
     isError: Boolean,
-) {
-
-  def ++(that: McpToolResult): McpToolResult = (this.isError, that.isError) match
-    case (false, false) => McpToolResult(this.content ++ that.content, this.structuredContent.orElse(that.structuredContent), false)
-    case (false, true)  => that
-    case (true, _)      => this
-
-}
+)
 object McpToolResult {
 
   def text(value: String, isError: Boolean): McpToolResult =

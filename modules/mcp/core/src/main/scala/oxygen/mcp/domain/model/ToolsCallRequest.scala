@@ -27,7 +27,7 @@ object ToolsCallRequest {
   given McpRequestCodec[ToolsCallRequest] =
     new McpRequestCodec[ToolsCallRequest] {
 
-      override val method: String = "tools/call"
+      override val method: McpMethod = McpMethod.ToolsCall
 
       override def decode(raw: RootServerRequest, principal: Option[McpPrincipal]): Either[McpError, ToolsCallRequest] =
         for {
@@ -43,18 +43,6 @@ object ToolsCallRequest {
           principal = principal,
         )
 
-      override def encode(value: ToolsCallRequest): (RootServerRequest, Option[McpPrincipal]) =
-        (
-          RootServerRequest(
-            version = value.version,
-            id = value.id.some,
-            method = method,
-            _meta = value._meta.some,
-            params = value.params.toJsonAST.some.collect { case j: Json.Obj => j },
-          ),
-          value.principal,
-        )
-
     }
 
 }
@@ -66,5 +54,5 @@ final case class ToolsCallResult(
 )
 object ToolsCallResult {
   given McpResponseCodec[ToolsCallResult] =
-    McpResponseCodec.forResult[ToolsCallResult, API.response.CallToolResponse](_.id, _.response)(ToolsCallResult(_, _))
+    McpResponseCodec.forResult[ToolsCallResult, API.response.CallToolResponse](_.id, _.response)
 }

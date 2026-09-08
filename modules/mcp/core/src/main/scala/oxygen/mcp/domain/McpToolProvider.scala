@@ -21,9 +21,6 @@ trait McpToolProvider {
   final def init(tools: ArraySeq[AppliedMcpTool]): RIO[Scope, McpToolProvider.Applied] =
     initState(tools).map { state => new McpToolProvider.AppliedImpl[S](this, state) }
 
-  final def initLayer(tools: ArraySeq[AppliedMcpTool]): TaskLayer[McpToolProvider.Applied] =
-    ZLayer.scoped { init(tools) }
-
 }
 object McpToolProvider {
 
@@ -36,7 +33,7 @@ object McpToolProvider {
       } yield appliedProvider
     }
 
-  private val missingAuth: McpError.Unauthorized = McpError.Unauthorized("Missing authorization")
+  private val missingAuth: McpError.Unauthorized = McpError.Unauthorized("authentication required")
 
   final case class BasicState(allTools: ArraySeq[AppliedMcpTool]) {
     val nonRequiredAuthTools: ArraySeq[AppliedMcpTool] = allTools.filterNot(_.authType.requiresAuth)

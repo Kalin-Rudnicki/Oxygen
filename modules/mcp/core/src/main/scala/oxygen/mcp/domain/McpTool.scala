@@ -7,10 +7,11 @@ import zio.*
 /**
   * One hosted MCP tool: its advertised metadata ([[Tool]]) plus a handler that runs a `tools/call`.
   *
-  * `handle` fails its effect channel with a protocol [[McpError]] — argument-decode failures and a
-  * consumer error `E` (mapped through [[McpToolResponseSchema.Failure]]) surface as an [[McpError]], which
-  * the HTTP layer turns into the right status (e.g. an auth error -> `401` + `WWW-Authenticate`). A
-  * successful call yields an [[McpToolResult]].
+  * A successful call yields an [[McpToolResult]] — which, for a derived tool's typed error `E`, is by
+  * default an `isError` result the model can self-correct from ([[McpToolResponseSchema.Failure]]). The
+  * `handle` effect channel fails with an [[McpError]] only for a *protocol* failure — an argument-decode
+  * error, or an error a consumer's custom `Failure` mapped into one (e.g. an auth error the HTTP layer
+  * turns into a `401` + `WWW-Authenticate`).
   */
 final case class McpTool[Api](
     tool: API.response.Tool,

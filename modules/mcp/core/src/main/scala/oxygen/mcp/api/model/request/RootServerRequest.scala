@@ -1,11 +1,9 @@
 package oxygen.mcp.api.model.request
 
 import oxygen.json.*
-import oxygen.json.syntax.build.*
 import oxygen.mcp.api.model.*
 import oxygen.mcp.api.model.request.*
 import oxygen.mcp.conversion.util.*
-import oxygen.mcp.domain.model.McpError
 import oxygen.predef.core.*
 import oxygen.schema.instances.given
 
@@ -18,21 +16,11 @@ final case class RootServerRequest(
 )
 object RootServerRequest {
 
-  def toJson(request: RootServerRequest): Json.Obj =
-    Json.Obj.empty
-      .addFieldEncoded("jsonrpc", request.version)
-      .addOptionalFieldEncoded("id", request.id)
-      .addFieldEncoded("method", request.method)
-      .addFieldOptional("params") {
-        (request.params, request._meta) match {
-          case (Some(params), Some(_meta)) => params.addFieldEncoded("_meta", _meta).some
-          case (Some(params), None)        => params.some
-          case (None, Some(_meta))         => Json.Obj.empty.addFieldEncoded("_meta", _meta).some
-          case (None, None)                => None
-        }
-      }
-
-  def fromJson(json: Json): Either[McpError, RootServerRequest] =
+  /**
+    * Decode the JSON-RPC request envelope. A `Left` is a structural failure (the json isn't the expected
+    * shape) reported as a plain message — the dispatcher lifts it into an `InvalidRequest` protocol error.
+    */
+  def fromJson(json: Json): Either[String, RootServerRequest] =
     for {
       json <- json.jsonObjectOrFail
       version <- json.decodeRequired[JsonRpcVersion]("jsonrpc")

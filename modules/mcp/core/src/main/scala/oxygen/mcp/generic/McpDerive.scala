@@ -18,8 +18,9 @@ import zio.*
   *   - each parameter becomes an [[McpParamCodec]] (model-supplied json, or an injected principal /
   *     tool-input), which both contributes to the tool's `inputSchema` and decodes a `tools/call`;
   *   - the result is encoded through an [[McpToolResponseSchema.Success]] (for `A`) and, on a typed failure,
-  *     an [[McpToolResponseSchema.Failure]] (for `E`) — a typed error is forced into a protocol [[McpError]]
-  *     that surfaces at the transport (e.g. an auth error -> `401`);
+  *     an [[McpToolResponseSchema.Failure]] (for `E`) — by default `E` becomes a successful `isError` result
+  *     the model can self-correct from; a consumer's custom `Failure` can instead force it into a protocol
+  *     [[McpError]] that surfaces at the transport (e.g. an auth error -> `401`);
   *   - `@mcpDoc` on the method / a parameter flows into the tool / property `description`.
   *
   * Each tool method must:
@@ -67,7 +68,7 @@ object McpDerive {
       Expr.summon[McpParamCodec[T]].getOrElse {
         Expr.summon[McpFieldParamCodec[T]] match {
           case Some(fieldParamCodecExpr) => '{ $fieldParamCodecExpr.named(${ Expr(name) }, ${ Expr(doc) }) }
-          case None                      => report.errorAndAbort(s"McpDerive: no given oxygen.mcp.domain.McpFieldParamCodec[${tpe.showAnsiCode}] for param '$name' of tool '$toolName'")
+          case None                      => report.errorAndAbort(s"McpDerive: no given oxygen.mcp.typeclass.McpFieldParamCodec[${tpe.showAnsiCode}] for param '$name' of tool '$toolName'")
         }
       }
 
@@ -93,7 +94,6 @@ object McpDerive {
       errTpe: TypeRepr,
       succTpe: TypeRepr,
       envTpe: TypeRepr,
-      envIsScoped: Boolean,
   ) {
 
     type R >: Scope
@@ -103,7 +103,6 @@ object McpDerive {
     given Type[E] = errTpe.asTypeOf
     given Type[A] = succTpe.asTypeOf
 
-    // TODO (KR) : @something
     val toolName: String = m.name
 
     def withInstances(using Quotes): ToolFunctionWithInstances =
@@ -145,7 +144,6 @@ object McpDerive {
     private def loopParseAndApplyParams(
         inputExpr: Expr[McpToolInput],
         argsExpr: Expr[Json],
-        configExpr: Expr[McpServerConfig],
     )(
         paramQueue: List[ParamReprWithInstance],
         parsedRStack: List[Term],
@@ -155,7 +153,7 @@ object McpDerive {
         case head :: tail =>
           '{
             McpParamCodec.runParam[fun.R, head.param.T, McpToolResult](${ head.inst }, $argsExpr, $inputExpr) { value =>
-              ${ loopParseAndApplyParams(inputExpr, argsExpr, configExpr)(tail, ('value).toTerm :: parsedRStack, f) }
+              ${ loopParseAndApplyParams(inputExpr, argsExpr)(tail, ('value).toTerm :: parsedRStack, f) }
             }
           }
         case Nil =>
@@ -164,7 +162,6 @@ object McpDerive {
               effect = ${ f(using q)(parsedRStack.reverse) },
               success = $succInst,
               failure = $errInst,
-              config = $configExpr,
             )
           }
       }
@@ -172,12 +169,10 @@ object McpDerive {
     private def parseAndApplyParams(
         inputExpr: Expr[McpToolInput],
         argsExpr: Expr[Json],
-        configExpr: Expr[McpServerConfig],
     )(f: Quotes ?=> List[Term] => Expr[ZIO[fun.R, fun.E, fun.A]])(using Quotes): Expr[ZIO[fun.R, McpError, McpToolResult]] =
       loopParseAndApplyParams(
         inputExpr = inputExpr,
         argsExpr = argsExpr,
-        configExpr = configExpr,
       )(
         paramQueue = params,
         parsedRStack = Nil,
@@ -197,12 +192,10 @@ object McpDerive {
         apiExpr: Expr[Api],
         inputExpr: Expr[McpToolInput],
         argsExpr: Expr[Json],
-        configExpr: Expr[McpServerConfig],
     )(using Quotes): Expr[ZIO[fun.R, McpError, McpToolResult]] =
       parseAndApplyParams(
         inputExpr,
         argsExpr,
-        configExpr,
       ) { parsedParams => applyParams(apiExpr, parsedParams) }
 
   }
@@ -223,10 +216,10 @@ object McpDerive {
 
     // Robustly extract the typed error `E` / success `A` from the method's ZIO return type, mirroring
     // oxygen-http's `RouteRepr.deriveRequired` (both a `Scope`- and `Any`-env ZIO are accepted).
-    val (envIsScoped, envTpe, errTpe, succTpe): (Boolean, TypeRepr, TypeRepr, TypeRepr) =
+    val (envTpe, errTpe, succTpe): (TypeRepr, TypeRepr, TypeRepr) =
       resType.widen.dealias.asType match {
-        case '[ZIO[Any, e, a]]   => (false, TypeRepr.of[Any], TypeRepr.of[e], TypeRepr.of[a])
-        case '[ZIO[Scope, e, a]] => (true, TypeRepr.of[Scope], TypeRepr.of[e], TypeRepr.of[a])
+        case '[ZIO[Any, e, a]]   => (TypeRepr.of[Any], TypeRepr.of[e], TypeRepr.of[a])
+        case '[ZIO[Scope, e, a]] => (TypeRepr.of[Scope], TypeRepr.of[e], TypeRepr.of[a])
         case '[ZIO[r, ?, ?]]     =>
           report.errorAndAbort(s"McpDerive: tool method `${m.name}` returns a ZIO whose R type is not `Scope` or `Any`: ${TypeRepr.of[r].showAnsiCode}")
         case _ =>
@@ -244,7 +237,6 @@ object McpDerive {
         errTpe = errTpe,
         succTpe = succTpe,
         envTpe = envTpe,
-        envIsScoped = envIsScoped,
       )
 
     val toolFunctionWithInstances: ToolFunctionWithInstances = toolFunction.withInstances
@@ -267,8 +259,7 @@ object McpDerive {
           authType = ToolAuthType.max(allParamCodecs.map(_.authType)),
           handle = { api => input =>
             val args: Json = input.arguments
-            val config: McpServerConfig = input.config
-            ${ toolFunctionWithInstances.parseAndCallFunction[Api]('api, 'input, 'args, 'config) }
+            ${ toolFunctionWithInstances.parseAndCallFunction[Api]('api, 'input, 'args) }
           },
         )
       }

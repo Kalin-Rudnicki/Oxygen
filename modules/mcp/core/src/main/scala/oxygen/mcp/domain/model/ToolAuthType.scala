@@ -1,21 +1,18 @@
 package oxygen.mcp.domain.model
 
-sealed abstract class ToolAuthType(final val ord: Int) {
+import oxygen.core.typeclass.StrictEnum
 
-  final def requireOptionalAuth: ToolAuthType = this match
-    case ToolAuthType.RequiredAuth => ToolAuthType.RequiredAuth
-    case ToolAuthType.OptionalAuth => ToolAuthType.RequiredAuth
-    case ToolAuthType.NoAuth       => ToolAuthType.NoAuth
+/** Whether a derived tool's parameters require the caller to be authenticated. Ordered by "how much auth". */
+enum ToolAuthType derives StrictEnum {
 
+  // Declaration order = increasing auth, so `Ordering.by(_.ordinal)` / `max` picks the strongest.
+  case NoAuth, OptionalAuth, RequiredAuth
+
+  /** Weaken a required-auth param to optional (an `Option[_]` of it does not force auth). */
   final def optionalAuth: ToolAuthType = this match
     case ToolAuthType.RequiredAuth => ToolAuthType.OptionalAuth
     case ToolAuthType.OptionalAuth => ToolAuthType.OptionalAuth
     case ToolAuthType.NoAuth       => ToolAuthType.NoAuth
-
-  final def maybeAuth: Boolean = this match
-    case ToolAuthType.RequiredAuth => true
-    case ToolAuthType.OptionalAuth => true
-    case ToolAuthType.NoAuth       => false
 
   final def requiresAuth: Boolean = this match
     case ToolAuthType.RequiredAuth => true
@@ -25,11 +22,7 @@ sealed abstract class ToolAuthType(final val ord: Int) {
 }
 object ToolAuthType {
 
-  case object RequiredAuth extends ToolAuthType(2)
-  case object OptionalAuth extends ToolAuthType(1)
-  case object NoAuth extends ToolAuthType(0)
-
-  given Ordering[ToolAuthType] = Ordering.by(_.ord)
+  given Ordering[ToolAuthType] = Ordering.by(_.ordinal)
 
   def max(types: Seq[ToolAuthType]): ToolAuthType = types.maxOption.getOrElse(ToolAuthType.NoAuth)
 

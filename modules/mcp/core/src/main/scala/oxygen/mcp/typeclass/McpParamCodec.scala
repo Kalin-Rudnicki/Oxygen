@@ -59,7 +59,7 @@ object McpParamCodec extends McpParamCodecLowPriority.LowPriority1 {
     override val inputParam: Option[API.response.ToolInputSchema.Param] =
       Some(API.response.ToolInputSchema.Param(name, field.schema, field.required, doc))
     override def decode(args: Json, input: McpToolInput): Either[McpError, A] =
-      args.requireJsonObject.flatMap { args => field.decodeField(name, args.findField(name)) }
+      args.requireJsonObject.flatMap { args => field.decodeField(name, args.valueMap.get(name)) }
   }
 
   sealed trait Special[A] extends McpParamCodec[A] {
@@ -108,10 +108,6 @@ object McpParamCodec extends McpParamCodecLowPriority.LowPriority1 {
     private def requireJsonObject: Either[McpError, Json.Obj] = self match
       case self: Json.Obj => self.asRight
       case _              => McpError.InvalidRequest("params are not a json object").asLeft
-
-  extension (self: Json.Obj)
-    private def findField(fieldName: String): Option[Json] =
-      self.value.collectFirst { case (`fieldName`, fieldValue) => fieldValue }
 
   /** Decode a param via its codec and continue with the value, or fail with the decode error. Emitted by [[oxygen.mcp.generic.McpDerive]]. */
   def runParam[R, A, B](codec: McpParamCodec[A], args: Json, input: McpToolInput)(use: A => ZIO[R, McpError, B]): ZIO[R, McpError, B] =

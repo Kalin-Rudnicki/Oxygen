@@ -2,17 +2,10 @@ package oxygen.mcp.domain
 
 import oxygen.mcp.api.model as API
 import oxygen.mcp.domain.model.*
-import oxygen.mcp.typeclass.*
 import zio.*
 
 /** `server/discover` — the stateless init handshake: advertise the supported versions + server info. No version gate. */
-final class ServerDiscoverHandler(config: McpServer.Config) extends McpMethodHandler {
-
-  override protected type TypedIn = ServerDiscoverRequest
-  override protected type TypedOut = ServerDiscoverResult
-
-  override protected val requestCodec: McpRequestCodec[ServerDiscoverRequest] = summon
-  override protected val responseCodec: McpResponseCodec[ServerDiscoverResult] = summon
+final class ServerDiscoverHandler(config: McpServer.Config) extends McpMethodHandler[ServerDiscoverRequest, ServerDiscoverResult] {
 
   override protected def handleRequest(in: ServerDiscoverRequest): ZIO[Scope, McpError, ServerDiscoverResult] =
     ZIO.succeed {

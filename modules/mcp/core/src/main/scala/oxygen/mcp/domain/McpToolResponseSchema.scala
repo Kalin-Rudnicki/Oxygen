@@ -6,19 +6,18 @@ import zio.*
 
 /**
   * The result codec of a derived MCP tool — the [[oxygen.mcp.generic.McpDerive]] analog of oxygen-http's
-  * `ResponseCodec`. A tool's success value `A` becomes an [[McpToolResult]]; a typed error `E` is forced
-  * into a protocol [[McpError]]:
+  * `ResponseCodec`. A tool's success value `A` becomes an [[McpToolResult]]; a typed error `E` becomes a
+  * [[Result]] (an [[McpToolResult]] *or* an [[McpError]]):
   *
   *   - [[Success]] — encode `A` into a successful result (`isError = false`).
-  *   - [[Failure]] — map an arbitrary consumer error `E` into an [[McpError]] (the protocol error), which
-  *     the HTTP layer surfaces (e.g. an auth error -> [[McpError.Unauthorized]] -> `401` + `WWW-Authenticate`).
+  *   - [[Failure]] — map a consumer error `E`. The **default** renders `E` as a *successful* result with
+  *     `isError = true` (per MCP SEP-1303) so the model sees it and self-corrects; a consumer can override
+  *     it to instead force `E` into a protocol/special [[McpError]] (e.g. an auth error ->
+  *     [[McpError.Unauthorized]] -> `401`) by returning an `McpError` from `encode`.
   *
-  * The default `Success` reuses a value's `JsonSchema`: the json becomes a human-readable `text` content
-  * block, and (for an object) is mirrored into `structuredContent`. The default `Failure` maps `E` to a
-  * generic [[McpError.InternalError]] carrying the compact-encoded value — a consumer overrides it (for
-  * auth/etc.) to return [[McpError.Unauthorized]] / [[McpError.Forbidden]] / [[McpError.InvalidParams]] / …
-  * A `given Failure[Nothing]` covers a tool that cannot fail typed-ly (`URIO[Scope, A]`), mirroring
-  * `ResponseCodec`'s `given nothing`.
+  * The default `Success`/`Failure` reuse a value's `JsonSchema`: the json becomes a human-readable `text`
+  * content block, and (for an object) is mirrored into `structuredContent`. A `given Failure[Nothing]`
+  * covers a tool that cannot fail typed-ly (`URIO[Scope, A]`), mirroring `ResponseCodec`'s `given nothing`.
   */
 object McpToolResponseSchema {
 
@@ -30,7 +29,7 @@ object McpToolResponseSchema {
 
   /** Encode a tool's success value into a (non-error) [[McpToolResult]]. */
   trait Success[A] {
-    def encode(config: McpServerConfig, value: A): McpToolResponseSchema.Result
+    def encode(value: A): McpToolResponseSchema.Result
   }
   object Success extends SuccessLowPriority.LowPriority1 {
 
@@ -43,12 +42,12 @@ object McpToolResponseSchema {
     /////// Instances ///////////////////////////////////////////////////////////////
 
     final case class FromJsonSchema[A](schema: JsonSchema[A]) extends McpToolResponseSchema.Success[A] {
-      override def encode(config: McpServerConfig, value: A): McpToolResponseSchema.Result =
+      override def encode(value: A): McpToolResponseSchema.Result =
         McpToolResult.json(schema.jsonEncoder.encodeJsonAST(value), false)
     }
 
     final case class FromPlainTextSchema[A](schema: PlainTextSchema[A]) extends McpToolResponseSchema.Success[A] {
-      override def encode(config: McpServerConfig, value: A): McpToolResponseSchema.Result =
+      override def encode(value: A): McpToolResponseSchema.Result =
         McpToolResult.text(schema.encode(value), false)
     }
 
@@ -70,9 +69,9 @@ object McpToolResponseSchema {
   //      Failure
   //////////////////////////////////////////////////////////////////////////////////////////////////////
 
-  /** Map a tool's typed error into the protocol [[McpError]] that surfaces at the transport. */
+  /** Map a tool's typed error into a [[Result]] — the default is an `isError` result; a consumer can override to an [[McpError]]. */
   trait Failure[E] {
-    def encode(config: McpServerConfig, value: E): McpToolResponseSchema.Result
+    def encode(value: E): McpToolResponseSchema.Result
   }
   object Failure extends FailureLowPriority.LowPriority1 {
 
@@ -87,26 +86,17 @@ object McpToolResponseSchema {
     /////// Instances ///////////////////////////////////////////////////////////////
 
     final case class FromJsonSchema[E](schema: JsonSchema[E]) extends McpToolResponseSchema.Failure[E] {
-      override def encode(config: McpServerConfig, value: E): McpToolResponseSchema.Result =
+      override def encode(value: E): McpToolResponseSchema.Result =
         McpToolResult.json(schema.jsonEncoder.encodeJsonAST(value), true)
     }
 
     final case class FromPlainTextSchema[E](schema: PlainTextSchema[E]) extends McpToolResponseSchema.Failure[E] {
-      override def encode(config: McpServerConfig, value: E): McpToolResponseSchema.Result =
+      override def encode(value: E): McpToolResponseSchema.Result =
         McpToolResult.text(schema.encode(value), true)
     }
 
     case object FromNothing extends McpToolResponseSchema.Failure[Nothing] {
-      override def encode(config: McpServerConfig, value: Nothing): McpToolResponseSchema.Result = McpError.InternalError(Some("unreachable: tool has no typed error"))
-    }
-
-    final case class ExtractPartialError[E](a: McpToolResponseSchema.Failure[E], partial: (McpServerConfig, E) => Option[McpError]) extends McpToolResponseSchema.Failure[E] {
-      override def encode(config: McpServerConfig, value: E): McpToolResponseSchema.Result =
-        partial(config, value).getOrElse { a.encode(config, value) }
-    }
-
-    final case class Contramapped[A, B](a: McpToolResponseSchema.Failure[A], ba: B => A) extends McpToolResponseSchema.Failure[B] {
-      override def encode(config: McpServerConfig, value: B): McpToolResponseSchema.Result = a.encode(config, ba(value))
+      override def encode(value: Nothing): McpToolResponseSchema.Result = McpError.InternalError(Some("unreachable: tool has no typed error"))
     }
 
   }
@@ -128,28 +118,24 @@ object McpToolResponseSchema {
   //////////////////////////////////////////////////////////////////////////////////////////////////////
 
   /**
-    * Run a derived tool's effect into an [[McpToolResult]] — a typed failure `E` becomes a protocol
-    * [[McpError]] via [[Failure]] (which then surfaces at the HTTP layer); a defect is caught (never dies)
-    * and reported as an [[McpError.InternalError]]; a success becomes a result via [[Success]]. Emitted by
-    * [[oxygen.mcp.generic.McpDerive]].
+    * Run a derived tool's effect into an [[McpToolResult]] — a typed failure `E` becomes a [[Result]] via
+    * [[Failure]] (an `isError` result by default, or a protocol [[McpError]] if the consumer's `Failure`
+    * maps it to one); a defect is left untouched so it hits the dispatcher's single defect boundary
+    * ([[McpServer]]); a success becomes a result via [[Success]]. Emitted by [[oxygen.mcp.generic.McpDerive]].
     */
   def run[R, E, A](
       effect: ZIO[R, E, A],
       success: McpToolResponseSchema.Success[A],
       failure: McpToolResponseSchema.Failure[E],
-      config: McpServerConfig,
   ): ZIO[R, McpError, McpToolResult] =
     effect.foldCauseZIO(
       cause =>
         cause.failureOption match {
-          case Some(e) => split(failure.encode(config, e))
-          case None    => ZIO.fail { defectError(cause) }
+          case Some(e) => split(failure.encode(e))
+          case None    => ZIO.refailCause { cause.stripFailures } // a pure defect/interrupt — hand it to the dispatcher's single defect boundary
         },
-      a => split(success.encode(config, a)),
+      a => split(success.encode(a)),
     )
-
-  private def defectError(cause: Cause[Any]): McpError =
-    McpError.InternalError(Some(cause.failureOrCause.fold(_.toString, _.prettyPrint)))
 
   private def split(result: McpToolResponseSchema.Result): IO[McpError, McpToolResult] = result match
     case result: McpToolResult => ZIO.succeed { result }

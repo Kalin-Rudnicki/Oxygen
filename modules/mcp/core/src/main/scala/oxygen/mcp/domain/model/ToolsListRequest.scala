@@ -26,24 +26,13 @@ object ToolsListRequest {
 
   given McpRequestCodec[ToolsListRequest] =
     new McpRequestCodec[ToolsListRequest] {
-      override val method: String = McpMethod.ToolsList.method
+      override val method: McpMethod = McpMethod.ToolsList
       override def decode(raw: RootServerRequest, principal: Option[McpPrincipal]): Either[McpError, ToolsListRequest] =
         for {
           id <- raw.id.toRight { McpError.InvalidRequest("Missing required `id` field") }
           _meta <- raw._meta.toRight { McpError.InvalidRequest("Missing required `_meta` field") }
           params <- raw.params.getOrElse(Json.Obj.empty).fromJsonAST[Params].leftMap(e => McpError.InvalidRequest(s"Unable to parse `params` : ${e.getMessage}"))
         } yield ToolsListRequest(raw.version, id, _meta, params, principal)
-      override def encode(value: ToolsListRequest): (RootServerRequest, Option[McpPrincipal]) =
-        (
-          RootServerRequest(
-            version = value.version,
-            id = value.id.some,
-            method = method,
-            _meta = value._meta.some,
-            params = value.params.toJsonAST.some.collect { case j: Json.Obj => j },
-          ),
-          value.principal,
-        )
     }
 
 }
@@ -55,5 +44,5 @@ final case class ToolsListResult(
 )
 object ToolsListResult {
   given McpResponseCodec[ToolsListResult] =
-    McpResponseCodec.forResult[ToolsListResult, API.response.ListToolsResponse](_.id, _.response)(ToolsListResult(_, _))
+    McpResponseCodec.forResult[ToolsListResult, API.response.ListToolsResponse](_.id, _.response)
 }

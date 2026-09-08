@@ -35,7 +35,7 @@ object McpDeriveSpec extends OxygenSpecDefault {
   // error -> `McpError.Unauthorized`), demonstrating a consumer overriding the generic default.
   private final case class Denied(reason: String)
   private object Denied {
-    given McpToolResponseSchema.Failure[Denied] = (_, d) => McpError.Unauthorized(d.reason)
+    given McpToolResponseSchema.Failure[Denied] = d => McpError.Unauthorized(d.reason)
   }
   private trait Guarded derives DeriveMcp {
     def secret(n: Int): ZIO[Scope, Denied, Int]
@@ -46,7 +46,7 @@ object McpDeriveSpec extends OxygenSpecDefault {
   private val guardedLayer: ULayer[Guarded] = ZLayer.succeed[Guarded](LiveGuarded)
 
   // A trait whose tools take the authenticated caller (injected, not decoded from args). The principal is
-  // the bare bearer token ([[McpPrincipal]] <: String); `unwrap` is that token.
+  // the bare bearer token (an `McpPrincipal`); `unwrap` is that token.
   private trait Secured derives DeriveMcp {
     def whoami(principal: McpPrincipal): URIO[Scope, String]
     def maybeWho(who: Option[McpPrincipal]): URIO[Scope, String]
@@ -58,11 +58,11 @@ object McpDeriveSpec extends OxygenSpecDefault {
   private val securedLayer: ULayer[Secured] = ZLayer.succeed[Secured](LiveSecured)
 
   // A consumer's OWN typed caller: any type with a `McpPrincipalDecoder` is injected + auth-requiring,
-  // exactly like `McpPrincipal` — decoded from the bearer token; an empty token is a decode failure.
+  // exactly like `McpPrincipal` — decoded from the bearer token; a token the consumer rejects is a decode failure.
   private final case class Caller(name: String)
   private object Caller {
     given McpPrincipalDecoder[Caller] =
-      McpPrincipalDecoder[McpPrincipal].mapOrFailMessage(p => if p.unwrap.isEmpty then Left("empty subject") else Right(Caller(p.unwrap)))
+      McpPrincipalDecoder[McpPrincipal].mapOrFailMessage(p => if p.unwrap == "reject" then Left("rejected subject") else Right(Caller(p.unwrap)))
   }
   private trait Typed derives DeriveMcp {
     def hello(caller: Caller): URIO[Scope, String]
@@ -129,7 +129,7 @@ object McpDeriveSpec extends OxygenSpecDefault {
   private def callAs(srv: McpServer, name: String, args: String, principal: Option[McpPrincipal]): UIO[Either[McpError.SpecialKind, API.response.RootServerResponse]] = {
     val bodyStr = s"""{ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "$name", "arguments": $args, "_meta": $meta } }"""
     val parsed: Either[McpError, API.request.RootServerRequest] =
-      Json.parse(bodyStr).leftMap(e => McpError.ParseError(e.toString)).flatMap(API.request.RootServerRequest.fromJson)
+      Json.parse(bodyStr).leftMap(e => McpError.ParseError(e.toString)).flatMap(API.request.RootServerRequest.fromJson(_).leftMap(McpError.InvalidRequest(_)))
     ZIO.scoped {
       ZIO.fromEither(parsed).orDieWith(e => new RuntimeException(e.toString)).flatMap { req =>
         srv.dispatch(req, principal).either
@@ -245,7 +245,7 @@ object McpDeriveSpec extends OxygenSpecDefault {
           srv <- typedServer
           hi <- callText(srv, "hello", "{}", Some(alice))
           anon <- callAs(srv, "hello", "{}", None)
-          bad <- callAs(srv, "hello", "{}", Some(principalOf("")))
+          bad <- callAs(srv, "hello", "{}", Some(principalOf("reject")))
           maybeAnon <- callText(srv, "maybeHello", "{ \"punct\": \"!\" }", None)
           maybeAlice <- callText(srv, "maybeHello", "{ \"punct\": \"?\" }", Some(alice))
         } yield {
@@ -258,7 +258,7 @@ object McpDeriveSpec extends OxygenSpecDefault {
             byName("maybeHello").tool.inputSchema.toString.contains("punct"),
             hi == List("hello alice"),
             anon == Left(McpError.Unauthorized("authentication required")),
-            bad == Left(McpError.Unauthorized("empty subject")),
+            bad == Left(McpError.Unauthorized("rejected subject")),
             maybeAnon == List("hello anon!"),
             maybeAlice == List("hello alice?"),
           )

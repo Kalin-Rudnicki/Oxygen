@@ -21,10 +21,10 @@ import zio.*
   */
 object NoteMcpSpec extends OxygenSpecDefault {
 
-  // A derived tool's typed error `E` is forced into a protocol `McpError` (see `McpResponseSchema.Failure`).
-  // A consumer overrides the generic default to map its domain error onto the right protocol error — here a
+  // By default a derived tool's typed error `E` becomes an `isError` result (see `McpToolResponseSchema.Failure`);
+  // this consumer overrides that to map its domain error onto a protocol `McpError` instead — here a
   // `NoteError.NotFound` -> `McpError.InvalidParams` naming the offending `id`.
-  private given McpToolResponseSchema.Failure[NoteError] = (_, e) =>
+  private given McpToolResponseSchema.Failure[NoteError] = e =>
     e match {
       case NoteError.NotFound(id) => McpError.InvalidParams("id", s"note not found: $id")
     }
@@ -58,7 +58,7 @@ object NoteMcpSpec extends OxygenSpecDefault {
   private def dispatch(server: McpServer, method: String, params: String): UIO[Either[McpError.SpecialKind, RootServerResponse]] = {
     val bodyStr = s"""{ "jsonrpc": "2.0", "id": 1, "method": "$method", "params": $params }"""
     val parsed: Either[McpError, RootServerRequest] =
-      Json.parse(bodyStr).leftMap(e => McpError.ParseError(e.toString)).flatMap(RootServerRequest.fromJson)
+      Json.parse(bodyStr).leftMap(e => McpError.ParseError(e.toString)).flatMap(RootServerRequest.fromJson(_).leftMap(McpError.InvalidRequest(_)))
     ZIO.scoped {
       ZIO.fromEither(parsed).orDieWith(e => new RuntimeException(e.toString)).flatMap { req =>
         server.dispatch(req, None).either

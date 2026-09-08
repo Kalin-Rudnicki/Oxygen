@@ -6,47 +6,36 @@ import oxygen.predef.core.*
 import oxygen.schema.JsonSchema
 
 /**
-  * A protocol-level failure raised while dispatching a request — the domain counterpart of a JSON-RPC
-  * error. Each case fixes an [[RpcErrorCode]] + human message (+ optional structured `data`), and a
-  * [[McpError.Kind]] the transport uses to pick an HTTP status (auth failures are surfaced by the HTTP
-  * layer as `401`/`403` with a `WWW-Authenticate` challenge, not as a JSON-RPC error body — but they
-  * still carry a code/message so a non-HTTP transport can render *something*).
+  * A failure raised while dispatching a request — the domain counterpart of a JSON-RPC error. Each case
+  * fixes an [[RpcErrorCode]] + human message (+ optional structured `data`). The dispatcher folds a
+  * [[ProtocolKind]] error into a **successful** JSON-RPC error body (HTTP `200`); a [[SpecialKind]] error
+  * (auth) is the one thing that escapes, surfaced by the HTTP layer as `401`/`403` with a
+  * `WWW-Authenticate` challenge (it still carries a code/message so a non-HTTP transport can render
+  * *something*).
   *
-  * A derived tool's typed error `E` (and an argument-decode failure) is forced into an [[McpError]] via
-  * [[McpToolResponseSchema.Failure]] — so a consumer's auth error can surface as [[Unauthorized]]/[[Forbidden]]
-  * and become a `401`/`403` at the HTTP layer. A tool that instead wants the model to see and self-correct
-  * from a failure returns a successful [[McpToolResult]] with `isError = true` (per MCP SEP-1303).
+  * This is the *protocol/transport* error channel — not how a tool reports a business failure. A derived
+  * tool's typed error `E` is, by default, rendered as a **successful** [[McpToolResult]] with
+  * `isError = true` (per MCP SEP-1303) so the model can see it and self-correct; only a consumer's custom
+  * [[McpToolResponseSchema.Failure]] turns `E` into one of these (e.g. an auth error -> [[Unauthorized]]).
+  * An argument-decode failure is an [[InvalidParams]] protocol error.
   */
 sealed trait McpError {
 
   def code: RpcErrorCode
   def message: String
   def data: Option[Json]
-  def kind: McpError.Kind
-
-  /** Render as a JSON-RPC `2.0` error response for the given request `id`. */
-  final def toResponse(id: API.RequestId): API.response.ErrorResponse =
-    API.response.ErrorResponse(API.JsonRpcVersion.V2, id, API.response.JsonRpcError(code.code, message, data))
 
 }
 object McpError {
 
-  /** How the transport should surface an error (core stays HTTP-free; the middleware maps to a status). */
-  enum Kind { case Protocol, Unauthorized, Forbidden }
+  /** A protocol error — folded into a successful JSON-RPC error body (HTTP `200`), echoing the request `id`. */
+  sealed trait ProtocolKind extends McpError
 
-  sealed trait ProtocolKind extends McpError {
-    override final def kind: McpError.Kind.Protocol.type = McpError.Kind.Protocol
-  }
-
+  /** An error that escapes the JSON-RPC body — the HTTP layer surfaces it as a real `401`/`403`. */
   sealed trait SpecialKind extends McpError
 
-  sealed trait UnauthorizedKind extends McpError.SpecialKind {
-    override final def kind: McpError.Kind.Unauthorized.type = McpError.Kind.Unauthorized
-  }
-
-  sealed trait ForbiddenKind extends McpError.SpecialKind {
-    override final def kind: McpError.Kind.Forbidden.type = McpError.Kind.Forbidden
-  }
+  sealed trait UnauthorizedKind extends McpError.SpecialKind
+  sealed trait ForbiddenKind extends McpError.SpecialKind
 
   ///////  ///////////////////////////////////////////////////////////////
 
@@ -107,10 +96,9 @@ object McpError {
     override val data: Option[Json] = None
   }
 
-  /** Authenticated but missing required scope(s) — the HTTP layer answers `403` (`insufficient_scope`). */
-  final case class Forbidden(missingScopes: List[String]) extends ForbiddenKind {
+  /** Authenticated but not permitted — the HTTP layer answers `403` + `WWW-Authenticate`. */
+  final case class Forbidden(message: String) extends ForbiddenKind {
     override val code: RpcErrorCode = RpcErrorCode.InvalidRequest
-    override val message: String = s"insufficient_scope; missing: ${missingScopes.mkString(" ")}"
     override val data: Option[Json] = None
   }
 

@@ -15,8 +15,4 @@ final case class McpToolInput(
     arguments: API.request.ToolArguments,
     meta: API.request.RequestMeta,
     principal: Option[McpPrincipal],
-) {
-
-  val config: McpServerConfig = McpServerConfig.todoEmpty // TODO (KR) :
-
-}
+)

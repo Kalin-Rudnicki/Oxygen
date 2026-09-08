@@ -78,25 +78,24 @@ final case class McpHttp(
       }
 
   private def handleRpc(bodyStr: String, rawAuthHeader: Option[String]): URIO[Scope, Response] = {
+    // A JSON syntax failure is a `ParseError` (-32700); a valid-json-but-wrong-shape envelope is a
+    // structural `InvalidRequest` (-32600) — `fromJson` reports the latter as a plain message.
     val (reqId, decoded): (RequestId, Either[McpError, API.request.RootServerRequest]) =
       Json.parse(bodyStr) match
         case Left(err)   => (RequestId.unknown, McpError.ParseError(err.getMessage).asLeft)
-        case Right(json) => (json.bestEffortId, API.request.RootServerRequest.fromJson(json))
+        case Right(json) => (json.bestEffortId, API.request.RootServerRequest.fromJson(json).leftMap(McpError.InvalidRequest(_)))
 
     // The bearer, if present, IS the principal — no validation here (that is the provider's job).
     val principal: Option[McpPrincipal] = rawAuthHeader.flatMap(McpPrincipal.decodeOption)
 
     // `server.dispatch` already renders protocol errors into the envelope; only a decode error or an auth
-    // (SpecialKind) error escapes — a decode failure renders as a JSON-RPC error body, auth as 401/403.
+    // (SpecialKind) error is left in the error channel — a decode failure renders as a JSON-RPC error body,
+    // auth as 401/403. A genuine defect (there should be none here) escapes to the outer endpoint as a 500.
     val effect: ZIO[Scope, McpError, API.response.RootServerResponse] =
       ZIO.fromEither { decoded }.flatMap { req => server.dispatch(req, principal) }
 
-    effect.foldCauseZIO(
-      cause =>
-        cause.failureOption match {
-          case Some(err) => ZIO.succeed { renderMcpError(reqId, err) }
-          case None      => ZIO.succeed { renderMcpError(reqId, McpError.InternalError(Some(cause.prettyPrint))) }
-        },
+    effect.foldZIO(
+      err => ZIO.succeed { renderMcpError(reqId, err) },
       resp => ZIO.succeed { jsonResponse(McpCodec.encodeResponse(resp)) },
     )
   }
@@ -105,22 +104,23 @@ final case class McpHttp(
     Response(status = Status.Ok, body = Body.fromCharSequence(json.showCompact))
       .addHeader(Header.ContentType(MediaType.application.json))
 
-  private def bearerChallenge(error: String): String =
-    if config.protectedResourceMetadata.isDefined then s"""Bearer resource_metadata="$resourceMetadataUrl", error="$error""""
-    else s"""Bearer error="$error""""
+  private def bearerChallenge(error: Option[String]): String = {
+    val params: List[String] =
+      config.protectedResourceMetadata.map(_ => s"""resource_metadata="$resourceMetadataUrl"""").toList :::
+        error.map(e => s"""error="$e"""").toList
+    if params.isEmpty then "Bearer" else s"Bearer ${params.mkString(", ")}"
+  }
+
+  private def challengeResponse(status: Status, message: String, challenge: String): Response =
+    Response(status = status, body = Body.fromCharSequence(message))
+      .addHeader(Header.ContentType(MediaType.text.plain))
+      .addHeader("WWW-Authenticate", challenge)
 
   private def renderMcpError(id: RequestId, err: McpError): Response =
-    err.kind match {
-      case McpError.Kind.Protocol =>
-        jsonResponse(McpCodec.encodeResponse(McpCodec.renderResponse(id, err)))
-      case McpError.Kind.Unauthorized =>
-        Response(status = Status.Unauthorized, body = Body.fromCharSequence(err.message))
-          .addHeader(Header.ContentType(MediaType.text.plain))
-          .addHeader("WWW-Authenticate", bearerChallenge("invalid_token"))
-      case McpError.Kind.Forbidden =>
-        Response(status = Status.Forbidden, body = Body.fromCharSequence(err.message))
-          .addHeader(Header.ContentType(MediaType.text.plain))
-          .addHeader("WWW-Authenticate", bearerChallenge("insufficient_scope"))
+    err match {
+      case protocol: McpError.ProtocolKind => jsonResponse(McpCodec.encodeResponse(McpCodec.renderResponse(id, protocol)))
+      case _: McpError.UnauthorizedKind    => challengeResponse(Status.Unauthorized, err.message, bearerChallenge("invalid_token".some))
+      case _: McpError.ForbiddenKind       => challengeResponse(Status.Forbidden, err.message, bearerChallenge(None))
     }
 
 }

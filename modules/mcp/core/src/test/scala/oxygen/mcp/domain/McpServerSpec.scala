@@ -50,7 +50,7 @@ object McpServerSpec extends OxygenSpecDefault {
         icons = None,
       ),
       authType = ToolAuthType.NoAuth,
-      handle = _ => _ => ZIO.fail(McpError.Forbidden(List("admin"))),
+      handle = _ => _ => ZIO.fail(McpError.Forbidden("admin only")),
     )
 
   private val cfg: McpServer.Config =
@@ -78,7 +78,7 @@ object McpServerSpec extends OxygenSpecDefault {
   /** Decode + dispatch a request body. `Left` is an escaped auth (special) error; `Right` is the response envelope. */
   private def dispatch(srv: McpServer, method: String, params: String): UIO[Either[McpError.SpecialKind, API.response.RootServerResponse]] = {
     val parsed: Either[McpError, API.request.RootServerRequest] =
-      Json.parse(body(method, params)).leftMap(e => McpError.ParseError(e.toString)).flatMap(API.request.RootServerRequest.fromJson)
+      Json.parse(body(method, params)).leftMap(e => McpError.ParseError(e.toString)).flatMap(API.request.RootServerRequest.fromJson(_).leftMap(McpError.InvalidRequest(_)))
     ZIO.scoped {
       ZIO.fromEither(parsed).orDieWith(e => new RuntimeException(e.toString)).flatMap { req =>
         srv.dispatch(req, None).either
@@ -152,7 +152,15 @@ object McpServerSpec extends OxygenSpecDefault {
         for {
           srv <- serverZ
           outcome <- dispatch(srv, "tools/call", params)
-        } yield assertTrue(outcome == Left(McpError.Forbidden(List("admin"))))
+        } yield assertTrue(outcome == Left(McpError.Forbidden("admin only")))
+      },
+      test("an unknown method renders a MethodNotFound protocol error body") {
+        for {
+          srv <- serverZ
+          outcome <- dispatch(srv, "resources/list", s"""{ "_meta": ${metaJson("2026-07-28")} }""")
+        } yield assertTrue(
+          protocolError(outcome).exists(e => e.code == RpcErrorCode.MethodNotFound.code && e.message.contains("resources/list")),
+        )
       },
       test("tools/call for an unknown tool renders an InvalidTool protocol error body") {
         val params = s"""{ "name": "does_not_exist", "arguments": {}, "_meta": ${metaJson("2026-07-28")} }"""
@@ -168,6 +176,16 @@ object McpServerSpec extends OxygenSpecDefault {
           srv <- serverZ
           outcome <- dispatch(srv, "tools/list", s"""{ "_meta": ${metaJson("1999-01-01")} }""")
         } yield assertTrue(protocolError(outcome).exists(_.code == RpcErrorCode.UnsupportedProtocolVersion.code))
+      },
+      test("McpPrincipal.decodeOption: case-insensitive scheme, rejects a missing/empty token") {
+        assertTrue(
+          McpPrincipal.decodeOption("Bearer abc").map(_.unwrap) == Some("abc"),
+          McpPrincipal.decodeOption("bearer abc").map(_.unwrap) == Some("abc"), // scheme is case-insensitive
+          McpPrincipal.decodeOption("Bearer ") == None, // empty token is NOT a principal
+          McpPrincipal.decodeOption("Bearer") == None, // no scheme separator
+          McpPrincipal.decodeOption("Basic abc") == None, // wrong scheme
+          McpPrincipal.decodeOption("") == None,
+        )
       },
       test("a JSON-RPC error renders with the request id and error code") {
         val id = API.RequestId.wrap(Json.number(1))

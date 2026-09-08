@@ -9,6 +9,7 @@ import oxygen.mcp.api.model.response.*
 import oxygen.mcp.domain.*
 import oxygen.mcp.domain.model.*
 import oxygen.predef.test.*
+import oxygen.schema.JsonSchema
 import zio.*
 import zio.http.*
 
@@ -59,6 +60,18 @@ object McpHttpSpec extends OxygenSpecDefault {
 
   private val meta: String = """{ "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} }"""
 
+  /** Decode a `tools/call` response body into its typed `CallToolResponse` (or the reason it isn't one). */
+  private def callResult(str: String): Either[String, CallToolResponse] =
+    for {
+      json <- Json.parse(str).leftMap(_.toString)
+      resp <- JsonSchema[RootServerResponse].jsonDecoder.decodeJsonAST(json).leftMap(_.toString)
+      result <- resp match {
+        case s: SuccessResponse => Right(s.result.unwrap)
+        case e: ErrorResponse   => Left(s"error response: ${e.error.message}")
+      }
+      call <- JsonSchema[CallToolResponse].jsonDecoder.decodeJsonAST(result).leftMap(_.toString)
+    } yield call
+
   override def testSpec: TestSpec =
     suite("McpHttpSpec")(
       test("POST /mcp tools/list returns 200; an unauthenticated caller sees only the non-auth tools") {
@@ -85,7 +98,12 @@ object McpHttpSpec extends OxygenSpecDefault {
           srv <- serverZ
           resp <- postTo(mcpEndpoint(srv), Some("any-token"), body)
           str <- resp.body.asString
-        } yield assertTrue(resp.status == Status.Ok, str.contains("secure"))
+        } yield assertTrue(
+          resp.status == Status.Ok,
+          callResult(str) == Right(
+            CallToolResponse(ResultType.Complete, List(ContentBlock.Text("secure", None)), None, Some(false)),
+          ),
+        )
       },
       test("POST /mcp tools/call on an open tool returns 200 and the result") {
         val body = s"""{ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "open", "arguments": {}, "_meta": $meta } }"""

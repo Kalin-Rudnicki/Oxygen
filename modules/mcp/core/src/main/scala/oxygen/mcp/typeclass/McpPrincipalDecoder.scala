@@ -6,7 +6,7 @@ import oxygen.schema.PlainTextSchema
 
 /**
   * How a derived tool obtains its injected "who is calling" parameter of type `A` from the transport-level
-  * [[McpPrincipal]] the HTTP layer resolved.
+  * [[McpPrincipal]] (the bare bearer token the transport threaded through).
   *
   * [[oxygen.mcp.generic.McpDerive]] treats any tool parameter whose type has a given `McpPrincipalDecoder`
   * as an *injected, authentication-requiring* parameter: it is supplied from [[McpToolInput.principal]]
@@ -14,10 +14,10 @@ import oxygen.schema.PlainTextSchema
   * the tool `requiresAuth` (a missing principal is a `401`). An `Option[A]` parameter is injected too but
   * does not require auth (`None` when the call is unauthenticated).
   *
-  * `mcp-core` ships only the identity instance for [[McpPrincipal]] itself. A consumer with its own typed
-  * token gives an instance for that type — typically [[McpPrincipalDecoder.fromPlainText]], re-decoding the
-  * raw [[McpPrincipal.token]] through the type's `PlainTextSchema` — so its tools can take the domain type
-  * directly instead of the generic principal.
+  * `mcp-core` ships only the identity instance for [[McpPrincipal]] itself, plus the `plainText` instance
+  * that re-decodes the raw token through a type's `PlainTextSchema` (wrapped in [[McpAuth]]). A consumer
+  * with its own typed token gives an instance for that type so its tools can take the domain type directly
+  * instead of the generic principal.
   *
   * Covariant: a decoder for a subtype serves a param of the supertype (e.g. a `TypedJWT`'s bare-`Token`
   * variant decoder satisfies a param typed as the JWT itself).
@@ -34,7 +34,7 @@ trait McpPrincipalDecoder[+A] {
   final def mapOrFailMessage[B](ab: A => Either[String, B]): McpPrincipalDecoder[B] = this.mapOrFail(ab(_).leftMap(McpError.Unauthorized(_)))
 
 }
-object McpPrincipalDecoder extends McpPrincipleDecoderLowPriority.LowPriority1 {
+object McpPrincipalDecoder extends McpPrincipalDecoderLowPriority.LowPriority1 {
 
   inline def apply[A: McpPrincipalDecoder as inst]: McpPrincipalDecoder[A] = inst
 
@@ -43,7 +43,7 @@ object McpPrincipalDecoder extends McpPrincipleDecoderLowPriority.LowPriority1 {
   //////////////////////////////////////////////////////////////////////////////////////////////////////
 
   /** The generic principal itself. */
-  given principal: McpPrincipalDecoder[McpPrincipal] = PrincipleDecoder
+  given principal: McpPrincipalDecoder[McpPrincipal] = PrincipalDecoder
 
   //////////////////////////////////////////////////////////////////////////////////////////////////////
   //      Instances
@@ -51,9 +51,7 @@ object McpPrincipalDecoder extends McpPrincipleDecoderLowPriority.LowPriority1 {
 
   sealed trait Special[A] extends McpPrincipalDecoder[A]
 
-  case object PrincipleDecoder extends McpPrincipalDecoder.Special[McpPrincipal] {
-
-    /** Turn the resolved principal into `A`; a `Left` is the protocol error the call fails with. */
+  case object PrincipalDecoder extends McpPrincipalDecoder.Special[McpPrincipal] {
     override def decode(principal: McpPrincipal): Either[McpError, McpPrincipal] = principal.asRight
   }
 
@@ -78,15 +76,16 @@ object McpPrincipalDecoder extends McpPrincipleDecoderLowPriority.LowPriority1 {
 //      LowPriority
 //////////////////////////////////////////////////////////////////////////////////////////////////////
 
-object McpPrincipleDecoderLowPriority {
+object McpPrincipalDecoderLowPriority {
 
   trait LowPriority1 {
 
     /**
-      * Decode the raw [[McpPrincipal.token]] with the given `PlainTextSchema[A]`. The token is the BARE bearer
-      * (the `Bearer ` scheme is stripped by the HTTP layer), so for a `TypedJWT` pass its bare-token variant's
-      * schema (`X.Token.schema` / `X.TokenOrBearer.schema`), not the default `Authorization`-header one, which
-      * only accepts the `Bearer …` form. A decode failure is an [[McpError.Unauthorized]].
+      * Decode the raw bearer token with the given `PlainTextSchema[A]`, wrapped in [[McpAuth]] (the marker
+      * that keeps this from firing for an ordinary `PlainTextSchema` field type). The token is the BARE
+      * bearer (the `Bearer ` scheme is stripped by the transport), so for a `TypedJWT` pass its bare-token
+      * variant's schema, not the default `Authorization`-header one. A decode failure is an
+      * [[McpError.Unauthorized]].
       */
     given plainText: [A: PlainTextSchema as schema] => McpPrincipalDecoder[McpAuth[A]] = McpPrincipalDecoder.FromPlainText(schema)
 
