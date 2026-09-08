@@ -34,6 +34,7 @@ object McpHttpSpec extends OxygenSpecDefault {
       discoverTtlMs = 0L,
       listTtlMs = 0L,
       cacheScope = CacheScope.Private,
+      exposeInternalErrors = false,
     )
 
   // `FilterRequiredAuth`: auth-required tools are hidden from an unauthenticated `tools/list` and gated on

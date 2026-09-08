@@ -26,7 +26,7 @@ object ToolsCallRequest {
   given McpRequestCodec[ToolsCallRequest] =
     new McpRequestCodec[ToolsCallRequest] {
 
-      override val method: String = McpMethod.ToolsCall.method
+      override val method: String = "tools/call"
 
       override def decode(raw: RootServerRequest, principal: Option[McpPrincipal]): Either[McpError, ToolsCallRequest] =
         for {

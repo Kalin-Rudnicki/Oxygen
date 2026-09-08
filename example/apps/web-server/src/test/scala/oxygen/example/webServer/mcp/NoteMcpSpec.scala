@@ -42,6 +42,7 @@ object NoteMcpSpec extends OxygenSpecDefault {
       discoverTtlMs = 0L,
       listTtlMs = 0L,
       cacheScope = CacheScope.Private,
+      exposeInternalErrors = false,
     )
 
   private def newServer: ZIO[Any, Nothing, McpServer] =

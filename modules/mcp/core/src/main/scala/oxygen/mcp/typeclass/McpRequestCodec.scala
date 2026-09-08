@@ -5,8 +5,8 @@ import oxygen.mcp.domain.model.*
 
 /**
   * Decode a raw JSON-RPC request envelope (+ the resolved principal) into a method's typed request `A`.
-  * The wire [[method]] is a plain `String` (not the [[oxygen.mcp.api.model.McpMethod]] enum) so a consumer
-  * can register a handler for a method outside the built-in surface.
+  * The wire [[method]] is a plain `String` so a consumer can register a handler for a method outside the
+  * built-in surface.
   */
 trait McpRequestCodec[A] {
 

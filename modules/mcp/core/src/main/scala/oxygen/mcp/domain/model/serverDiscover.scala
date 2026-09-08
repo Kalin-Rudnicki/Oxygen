@@ -14,7 +14,7 @@ object ServerDiscoverRequest {
 
   given McpRequestCodec[ServerDiscoverRequest] =
     new McpRequestCodec[ServerDiscoverRequest] {
-      override val method: String = McpMethod.ServerDiscover.method
+      override val method: String = "server/discover"
       override def decode(raw: RootServerRequest, principal: Option[McpPrincipal]): Either[McpError, ServerDiscoverRequest] =
         for {
           id <- raw.id.toRight { McpError.InvalidRequest("Missing required `id` field") }

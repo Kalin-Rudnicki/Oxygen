@@ -25,7 +25,7 @@ object ToolsListRequest {
 
   given McpRequestCodec[ToolsListRequest] =
     new McpRequestCodec[ToolsListRequest] {
-      override val method: String = McpMethod.ToolsList.method
+      override val method: String = "tools/list"
       override def decode(raw: RootServerRequest, principal: Option[McpPrincipal]): Either[McpError, ToolsListRequest] =
         for {
           id <- raw.id.toRight { McpError.InvalidRequest("Missing required `id` field") }

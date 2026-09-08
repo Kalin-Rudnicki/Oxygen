@@ -53,6 +53,22 @@ object McpServerSpec extends OxygenSpecDefault {
       handle = _ => _ => ZIO.fail(McpError.Forbidden("admin only")),
     )
 
+  // A tool whose handler DIES (a defect, not a typed failure) — exercises the single defect boundary.
+  private val explodeTool: McpTool[Weather] =
+    McpTool[Weather](
+      tool = API.response.Tool(
+        name = "explode",
+        title = None,
+        description = None,
+        inputSchema = API.response.ToolInputSchema.wrap(Json.obj("type" -> Json.string("object"))),
+        outputSchema = None,
+        annotations = None,
+        icons = None,
+      ),
+      authType = ToolAuthType.NoAuth,
+      handle = _ => _ => ZIO.die(new RuntimeException("boom-secret-internal-detail")),
+    )
+
   private val cfg: McpServer.Config =
     McpServer.Config(
       supportedVersions = List(API.ProtocolVersion.V2026_07_28),
@@ -62,11 +78,18 @@ object McpServerSpec extends OxygenSpecDefault {
       discoverTtlMs = 0L,
       listTtlMs = 0L,
       cacheScope = API.response.CacheScope.Private,
+      exposeInternalErrors = false,
     )
 
   private val serverZ: UIO[McpServer] = {
     val tools = AppliedMcpTools(Growable.many(List(reportTool.apply(LiveWeather), boomTool.apply(LiveWeather))))
     ZIO.scoped(McpToolProvider.NoPreFilter.init(tools.arraySeq)).orDie.map(McpServer.build(cfg, _))
+  }
+
+  /** A one-tool server hosting `explode`, built with `exposeInternalErrors` set as given. */
+  private def explodeServer(exposeInternalErrors: Boolean): UIO[McpServer] = {
+    val tools = AppliedMcpTools(Growable.single(explodeTool.apply(LiveWeather)))
+    ZIO.scoped(McpToolProvider.NoPreFilter.init(tools.arraySeq)).orDie.map(McpServer.build(cfg.copy(exposeInternalErrors = exposeInternalErrors), _))
   }
 
   private def metaJson(version: String): String =
@@ -153,6 +176,24 @@ object McpServerSpec extends OxygenSpecDefault {
           srv <- serverZ
           outcome <- dispatch(srv, "tools/call", params)
         } yield assertTrue(outcome == Left(McpError.Forbidden("admin only")))
+      },
+      test("a tool defect renders a detail-free InternalError when exposeInternalErrors is off (no leak to the model)") {
+        val params = s"""{ "name": "explode", "arguments": {}, "_meta": ${metaJson("2026-07-28")} }"""
+        for {
+          srv <- explodeServer(exposeInternalErrors = false)
+          outcome <- dispatch(srv, "tools/call", params)
+        } yield assertTrue(
+          protocolError(outcome).exists(e => e.code == RpcErrorCode.InternalError.code && e.message == "internal error" && !e.message.contains("boom-secret")),
+        )
+      },
+      test("a tool defect includes the defect message when exposeInternalErrors is on") {
+        val params = s"""{ "name": "explode", "arguments": {}, "_meta": ${metaJson("2026-07-28")} }"""
+        for {
+          srv <- explodeServer(exposeInternalErrors = true)
+          outcome <- dispatch(srv, "tools/call", params)
+        } yield assertTrue(
+          protocolError(outcome).exists(e => e.code == RpcErrorCode.InternalError.code && e.message.contains("boom-secret-internal-detail")),
+        )
       },
       test("an unknown method renders a MethodNotFound protocol error body") {
         for {

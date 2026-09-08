@@ -5,7 +5,7 @@ import oxygen.mcp.api.model as API
 import oxygen.predef.core.*
 
 /**
-  * The outcome of running a tool (domain) — mapped to the wire `CallTool.Result` at the boundary. Per
+  * The outcome of running a tool (domain) — mapped to the wire `CallToolResponse` at the boundary. Per
   * MCP, a tool-execution error is a *result* with `isError = true` (not a JSON-RPC protocol error), so
   * the model can see it and self-correct.
   */

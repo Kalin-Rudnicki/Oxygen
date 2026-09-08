@@ -5,7 +5,7 @@ import oxygen.mcp.domain.model.*
 import zio.*
 
 /**
-  * One hosted MCP tool: its advertised metadata ([[Tool]]) plus a handler that runs a `tools/call`.
+  * One hosted MCP tool: its advertised metadata ([[oxygen.mcp.api.model.response.Tool]]) plus a handler that runs a `tools/call`.
   *
   * A successful call yields an [[McpToolResult]] — which, for a derived tool's typed error `E`, is by
   * default an `isError` result the model can self-correct from ([[McpToolResponseSchema.Failure]]). The

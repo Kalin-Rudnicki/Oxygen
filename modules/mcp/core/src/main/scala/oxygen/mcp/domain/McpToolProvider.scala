@@ -9,9 +9,8 @@ import zio.*
   * *presence* (a present bearer means "a token was sent", never "a valid token") and filter which tools an
   * unauthenticated caller may see. A consumer that wants real validation (verify the token, check scopes,
   * resolve a user) supplies its own `McpToolProvider` here — that is the intended and only place auth logic
-  * belongs; neither [[McpServer]] nor the HTTP transport validates anything.
-  *
-  * Could also potentially dynamically add tools.
+  * belongs; neither [[McpServer]] nor the HTTP transport validates anything. A custom provider can also
+  * shape the visible tool set (filter, or add tools) per principal.
   */
 trait McpToolProvider {
 

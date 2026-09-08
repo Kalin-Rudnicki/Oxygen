@@ -16,7 +16,7 @@ import zio.*
   *     `tools/call` `arguments` and contributes an [[inputParam]] to the tool's `inputSchema`; or
   *   - injected — supplied from the [[McpToolInput]] rather than the arguments, and excluded from the
   *     input schema (`inputParam = None`): the authenticated caller as any type with a
-  *     [[McpPrincipalDecoder]] ([[principal]] / [[optionalPrincipal]]), or the whole [[mcpToolInput]].
+  *     [[McpPrincipalDecoder]] (the `principal` / `optionalPrincipal` givens), or the whole [[McpToolInput]].
   */
 sealed trait McpParamCodec[A] {
 

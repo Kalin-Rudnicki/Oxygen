@@ -99,6 +99,7 @@ object McpDeriveSpec extends OxygenSpecDefault {
       discoverTtlMs = 0L,
       listTtlMs = 0L,
       cacheScope = API.response.CacheScope.Private,
+      exposeInternalErrors = false,
     )
 
   private def appliedTools[Api](tools: McpTools[Api], impl: ULayer[Api]): UIO[AppliedMcpTools] =
