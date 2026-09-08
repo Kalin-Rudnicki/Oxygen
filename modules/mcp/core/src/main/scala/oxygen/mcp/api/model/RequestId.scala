@@ -13,6 +13,8 @@ object RequestId {
 
   def wrap(json: Json): RequestId = json
 
+  def unknown: RequestId = Json.Null
+
   given JsonSchema[RequestId] = JsonSchema.json.transform(wrap, x => x)
 
 }

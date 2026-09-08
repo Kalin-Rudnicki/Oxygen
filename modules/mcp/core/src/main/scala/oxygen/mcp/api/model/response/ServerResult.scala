@@ -1,6 +1,7 @@
 package oxygen.mcp.api.model.response
 
 import oxygen.json.*
+import oxygen.schema.JsonSchema
 
 /**
   * The encoded body of a server response (MCP `2026-07-28`) — the method-specific result payload
@@ -9,9 +10,9 @@ import oxygen.json.*
   * swapped for any other free-form json, yet still usable as a [[oxygen.json.Json]] without
   * unwrapping (it flows straight into [[SuccessResponse.result]]).
   */
-opaque type ServerResponse <: Json = Json
-object ServerResponse {
-
-  def wrap(json: Json): ServerResponse = json
-
+opaque type ServerResult = Json
+object ServerResult {
+  def wrap(json: Json): ServerResult = json
+  extension (self: ServerResult) def unwrap: Json = self
+  given JsonSchema[ServerResult] = JsonSchema.json
 }
