@@ -4,6 +4,7 @@ import oxygen.json.*
 import oxygen.mcp.api.model as API
 import oxygen.mcp.domain.*
 import oxygen.mcp.domain.model.*
+import oxygen.mcp.typeclass.*
 import oxygen.meta.{*, given}
 import oxygen.predef.core.*
 import oxygen.quoted.*
@@ -16,8 +17,8 @@ import zio.*
   * generic derivation ([[oxygen.http.core.generic.RouteRepr]] / `DerivedServerEndpointImpl`):
   *   - each parameter becomes an [[McpParamCodec]] (model-supplied json, or an injected principal /
   *     tool-input), which both contributes to the tool's `inputSchema` and decodes a `tools/call`;
-  *   - the result is encoded through an [[McpResponseSchema.Success]] (for `A`) and, on a typed failure,
-  *     an [[McpResponseSchema.Failure]] (for `E`) — a typed error is forced into a protocol [[McpError]]
+  *   - the result is encoded through an [[McpToolResponseSchema.Success]] (for `A`) and, on a typed failure,
+  *     an [[McpToolResponseSchema.Failure]] (for `E`) — a typed error is forced into a protocol [[McpError]]
   *     that surfaces at the transport (e.g. an auth error -> `401`);
   *   - `@mcpDoc` on the method / a parameter flows into the tool / property `description`.
   *
@@ -42,19 +43,169 @@ object McpDerive {
 
     if methods.isEmpty then report.errorAndAbort(s"DeriveMcp.derived: ${apiTpe.showAnsiCode} has no abstract tool methods")
 
-    val toolsExpr: Expr[List[McpTool[Api]]] = Expr.ofList(methods.map(m => toolExpr[Api](apiTpe, m)))
+    val derivedTools: List[Expr[McpTool[Api]]] = methods.map { m => toolExpr[Api](apiTpe, m) }
+
+    val toolsExpr: Expr[List[McpTool[Api]]] = Expr.ofList(derivedTools)
     val tagExpr: Expr[Tag[Api]] =
       Expr.summon[Tag[Api]].getOrElse(report.errorAndAbort(s"DeriveMcp: no given zio.Tag[${apiTpe.showAnsiCode}]"))
 
     '{
       new DeriveMcp[Api] {
-        override def tools: McpTools[Api] = McpTools.of[Api]($tagExpr)(Growable.many($toolsExpr))
+        private lazy val cachedTools: List[McpTool[Api]] = $toolsExpr
+        override def tools: McpTools[Api] = McpTools.of[Api]($tagExpr)(Growable.many(cachedTools))
       }
     }
   }
 
   /** One derived param: its name, type, and `@mcpDoc` (if any). */
-  private final case class ParamRepr(name: String, tpe: TypeRepr, doc: Option[String])
+  private final case class ParamRepr(name: String, tpe: TypeRepr, doc: Option[String]) {
+
+    type T
+    given Type[T] = tpe.asTypeOf
+
+    def paramCodec(toolName: String)(using Quotes): Expr[McpParamCodec[T]] =
+      Expr.summon[McpParamCodec[T]].getOrElse {
+        Expr.summon[McpFieldParamCodec[T]] match {
+          case Some(fieldParamCodecExpr) => '{ $fieldParamCodecExpr.named(${ Expr(name) }, ${ Expr(doc) }) }
+          case None                      => report.errorAndAbort(s"McpDerive: no given oxygen.mcp.domain.McpFieldParamCodec[${tpe.showAnsiCode}] for param '$name' of tool '$toolName'")
+        }
+      }
+
+    def withInstance(toolName: String)(using Quotes): ParamReprWithInstance =
+      ParamReprWithInstance(this)(this.paramCodec(toolName))
+
+  }
+
+  private final class ParamReprWithInstance(val param: ParamRepr)(val inst: Expr[McpParamCodec[param.T]]) {
+
+    def cacheInstance[A: Type](f: ParamReprWithInstance => Expr[A])(using Quotes): Expr[A] =
+      ValDef.companion.letExpr[McpParamCodec[param.T], A](s"instance_param_${param.name}", inst, ValDef.ValType.LazyVal) { cachedInst =>
+        f(ParamReprWithInstance(param)(cachedInst))
+      }
+
+  }
+
+  private final case class ToolFunction(
+      m: Symbol,
+      toolDoc: Option[String],
+      hasParamList: Boolean,
+      params: List[ParamRepr],
+      errTpe: TypeRepr,
+      succTpe: TypeRepr,
+      envTpe: TypeRepr,
+      envIsScoped: Boolean,
+  ) {
+
+    type R >: Scope
+    type E
+    type A
+    given Type[R] = envTpe.asTypeOf
+    given Type[E] = errTpe.asTypeOf
+    given Type[A] = succTpe.asTypeOf
+
+    // TODO (KR) : @something
+    val toolName: String = m.name
+
+    def withInstances(using Quotes): ToolFunctionWithInstances =
+      ToolFunctionWithInstances(this)(
+        params.map(_.withInstance(toolName)),
+        summonResponse[McpToolResponseSchema.Failure[E]](s"tool `$toolName` error channel"),
+        summonResponse[McpToolResponseSchema.Success[A]](s"tool `$toolName` success channel"),
+      )
+
+  }
+
+  private final class ToolFunctionWithInstances(val fun: ToolFunction)(
+      val params: List[ParamReprWithInstance],
+      val errInst: Expr[McpToolResponseSchema.Failure[fun.E]],
+      val succInst: Expr[McpToolResponseSchema.Success[fun.A]],
+  ) {
+
+    private def loopCache[A: Type](
+        paramQueue: List[ParamReprWithInstance],
+        cachedParamRStack: List[ParamReprWithInstance],
+        cachedErrInst: Expr[McpToolResponseSchema.Failure[fun.E]],
+        cachedSuccInst: Expr[McpToolResponseSchema.Success[fun.A]],
+        f: ToolFunctionWithInstances => Expr[A],
+    )(using Quotes): Expr[A] =
+      paramQueue match {
+        case head :: tail => head.cacheInstance[A] { cachedHead => loopCache[A](tail, cachedHead :: cachedParamRStack, errInst, succInst, f) }
+        case Nil          =>
+          val cachedInstances: ToolFunctionWithInstances = ToolFunctionWithInstances(fun)(cachedParamRStack.reverse, cachedErrInst, cachedSuccInst)
+          f(cachedInstances)
+      }
+
+    def cacheInstances[A: Type](f: ToolFunctionWithInstances => Expr[A])(using Quotes): Expr[A] =
+      ValDef.companion.letExpr[McpToolResponseSchema.Failure[fun.E], A](s"instance_failure", errInst, ValDef.ValType.LazyVal) { cachedErrInst =>
+        ValDef.companion.letExpr[McpToolResponseSchema.Success[fun.A], A](s"instance_success", succInst, ValDef.ValType.LazyVal) { cachedSuccInst =>
+          loopCache[A](params, Nil, cachedErrInst, cachedSuccInst, f)
+        }
+      }
+
+    private def loopParseAndApplyParams(
+        inputExpr: Expr[McpToolInput],
+        argsExpr: Expr[Json],
+        configExpr: Expr[McpServerConfig],
+    )(
+        paramQueue: List[ParamReprWithInstance],
+        parsedRStack: List[Term],
+        f: Quotes ?=> List[Term] => Expr[ZIO[fun.R, fun.E, fun.A]],
+    )(using q: Quotes): Expr[ZIO[fun.R, McpError, McpToolResult]] =
+      paramQueue match {
+        case head :: tail =>
+          '{
+            McpToolResponseSchema.runParam[fun.R, head.param.T, McpToolResult](${ head.inst }, $argsExpr, $inputExpr) { value =>
+              ${ loopParseAndApplyParams(inputExpr, argsExpr, configExpr)(tail, ('value).toTerm :: parsedRStack, f) }
+            }
+          }
+        case Nil =>
+          '{
+            McpToolResponseSchema.run[fun.R, fun.E, fun.A](
+              effect = ${ f(using q)(parsedRStack.reverse) },
+              success = $succInst,
+              failure = $errInst,
+              config = $configExpr,
+            )
+          }
+      }
+
+    private def parseAndApplyParams(
+        inputExpr: Expr[McpToolInput],
+        argsExpr: Expr[Json],
+        configExpr: Expr[McpServerConfig],
+    )(f: Quotes ?=> List[Term] => Expr[ZIO[fun.R, fun.E, fun.A]])(using Quotes): Expr[ZIO[fun.R, McpError, McpToolResult]] =
+      loopParseAndApplyParams(
+        inputExpr = inputExpr,
+        argsExpr = argsExpr,
+        configExpr = configExpr,
+      )(
+        paramQueue = params,
+        parsedRStack = Nil,
+        f = f,
+      )
+
+    private def applyParams[Api: Type](
+        apiExpr: Expr[Api],
+        parsedParams: List[Term],
+    )(using Quotes): Expr[ZIO[fun.R, fun.E, fun.A]] = {
+      val select: Term = apiExpr.toTerm.select(fun.m)
+      val callTerm: Term = if fun.hasParamList then select.appliedToArgs(parsedParams) else select
+      callTerm.asExprOf[ZIO[fun.R, fun.E, fun.A]]
+    }
+
+    def parseAndCallFunction[Api: Type](
+        apiExpr: Expr[Api],
+        inputExpr: Expr[McpToolInput],
+        argsExpr: Expr[Json],
+        configExpr: Expr[McpServerConfig],
+    )(using Quotes): Expr[ZIO[fun.R, McpError, McpToolResult]] =
+      parseAndApplyParams(
+        inputExpr,
+        argsExpr,
+        configExpr,
+      ) { parsedParams => applyParams(apiExpr, parsedParams) }
+
+  }
 
   private def toolExpr[Api: Type](apiTpe: TypeRepr, m: Symbol)(using Quotes): Expr[McpTool[Api]] = {
     val (params, resType, hasParamList): (List[ParamRepr], TypeRepr, Boolean) =
@@ -72,129 +223,57 @@ object McpDerive {
 
     // Robustly extract the typed error `E` / success `A` from the method's ZIO return type, mirroring
     // oxygen-http's `RouteRepr.deriveRequired` (both a `Scope`- and `Any`-env ZIO are accepted).
-    val (errTpe, succTpe): (TypeRepr, TypeRepr) =
+    val (envIsScoped, envTpe, errTpe, succTpe): (Boolean, TypeRepr, TypeRepr, TypeRepr) =
       resType.widen.dealias.asType match {
-        case '[ZIO[Any, e, a]]   => (TypeRepr.of[e], TypeRepr.of[a])
-        case '[ZIO[Scope, e, a]] => (TypeRepr.of[e], TypeRepr.of[a])
+        case '[ZIO[Any, e, a]]   => (false, TypeRepr.of[Any], TypeRepr.of[e], TypeRepr.of[a])
+        case '[ZIO[Scope, e, a]] => (true, TypeRepr.of[Scope], TypeRepr.of[e], TypeRepr.of[a])
         case '[ZIO[r, ?, ?]]     =>
           report.errorAndAbort(s"McpDerive: tool method `${m.name}` returns a ZIO whose R type is not `Scope` or `Any`: ${TypeRepr.of[r].showAnsiCode}")
         case _ =>
           report.errorAndAbort(s"McpDerive: tool method `${m.name}` must return zio.ZIO[Scope | Any, E, A] (e.g. URIO[Scope, A]); got ${resType.showAnsiCode}")
       }
 
-    // A param whose type has a `McpPrincipalDecoder` (e.g. `McpPrincipal`, or a consumer's own typed token)
-    // is injected from the authenticated caller rather than decoded from args (and excluded from the input
-    // schema); a required (non-`Option`) one sets requiresAuth.
-    val requiresAuth: Boolean = params.exists(p => isRequiredPrincipal(p.tpe))
-
     val toolDoc: Option[String] = m.annotations.optionalOfValue[mcpDoc].map(_.doc)
 
-    // Every param's schema contribution (`None` for an injected param) — folded into the `inputSchema`.
-    val inputParamExprs: List[Expr[Option[API.response.ToolInputSchema.Param]]] =
-      params.map { p =>
-        type T
-        given Type[T] = p.tpe.asTypeOf
-        '{ ${ codecExpr[T](m, p) }.inputParam }
-      }
-
-    val handlerExpr: Expr[Api => McpToolInput => ZIO[Scope, McpError, McpToolResult]] =
-      '{ (api: Api) => (input: McpToolInput) =>
-        val args: Json = input.arguments
-        ${ buildInvocation[Api](m, params, hasParamList, errTpe, succTpe, 'api, 'input, 'args, Nil) }
-      }
-
-    '{
-      McpTool[Api](
-        tool = API.response.Tool(
-          name = ${ Expr(m.name) },
-          title = None,
-          description = ${ Expr(toolDoc) },
-          inputSchema = API.response.ToolInputSchema.fromParams(${ Expr.ofList(inputParamExprs) }.flatten),
-          outputSchema = None,
-          annotations = None,
-          icons = None,
-        ),
-        requiresAuth = ${ Expr(requiresAuth) },
-        handle = $handlerExpr,
+    val toolFunction: ToolFunction =
+      ToolFunction(
+        m = m,
+        toolDoc = toolDoc,
+        hasParamList = hasParamList,
+        params = params,
+        errTpe = errTpe,
+        succTpe = succTpe,
+        envTpe = envTpe,
+        envIsScoped = envIsScoped,
       )
-    }
-  }
 
-  /** The given `McpPrincipalDecoder` for `pt`, if one is in scope at the derivation site. */
-  private def principalDecoder(using Quotes)(pt: TypeRepr): Option[Expr[McpPrincipalDecoder[?]]] = {
-    type T
-    given Type[T] = pt.asTypeOf
-    Expr.summon[McpPrincipalDecoder[T]]
-  }
+    val toolFunctionWithInstances: ToolFunctionWithInstances = toolFunction.withInstances
 
-  /** A required (non-`Option`) injected caller: any type with a `McpPrincipalDecoder`. */
-  private def isRequiredPrincipal(using Quotes)(pt: TypeRepr): Boolean =
-    !(pt =:= TypeRepr.of[McpToolInput]) && principalDecoder(pt).isDefined
+    toolFunctionWithInstances.cacheInstances { toolFunctionWithInstances =>
+      '{
+        lazy val allParamCodecs: List[McpParamCodec[?]] =
+          ${ Expr.ofList(toolFunctionWithInstances.params.map(_.inst)) }
 
-  /** The inner type of an `Option[t]` whose `t` has a `McpPrincipalDecoder` (an optional injected caller). */
-  private def optionalPrincipalInner(using Quotes)(pt: TypeRepr): Option[TypeRepr] =
-    pt.asType match {
-      case '[Option[t]] => Option.when(principalDecoder(TypeRepr.of[t]).isDefined)(TypeRepr.of[t])
-      case _            => None
-    }
-
-  /**
-    * The [[McpParamCodec]] for one param: an injected caller (via its [[McpPrincipalDecoder]]) / tool-input,
-    * or — for a model-supplied param — the summoned name-agnostic [[McpFieldParamCodec]] `.named` with the
-    * param name (+ `@mcpDoc`). An injected-caller type wins over a `JsonSchema` for the same type.
-    */
-  private def codecExpr[T: Type](m: Symbol, p: ParamRepr)(using Quotes): Expr[McpParamCodec[T]] =
-    if p.tpe =:= TypeRepr.of[McpToolInput] then '{ McpParamCodec.toolInput }.asExprOf[McpParamCodec[T]]
-    else if isRequiredPrincipal(p.tpe) then
-      '{ McpParamCodec.principal[T](using ${ principalDecoder(p.tpe).get.asExprOf[McpPrincipalDecoder[T]] }) }
-    else
-      optionalPrincipalInner(p.tpe) match {
-        case Some(inner) =>
-          type I
-          given Type[I] = inner.asTypeOf
-          '{ McpParamCodec.optionalPrincipal[I](using ${ Expr.summon[McpPrincipalDecoder[I]].get }) }.asExprOf[McpParamCodec[T]]
-        case None =>
-          val field: Expr[McpFieldParamCodec[T]] = summonFieldCodec[T](s"param `${p.name}` of tool `${m.name}`")
-          '{ $field.named(${ Expr(p.name) }, ${ Expr(p.doc) }) }
+        McpTool[Api](
+          tool = API.response.Tool(
+            name = ${ Expr(toolFunctionWithInstances.fun.toolName) },
+            title = None,
+            description = ${ Expr(toolFunctionWithInstances.fun.toolDoc) },
+            inputSchema = API.response.ToolInputSchema.fromParams(allParamCodecs.flatMap(_.inputParam)),
+            outputSchema = None,
+            annotations = None,
+            icons = None,
+          ),
+          authType = ToolAuthType.max(allParamCodecs.map(_.authType)),
+          handle = { api => input =>
+            val args: Json = input.arguments
+            val config: McpServerConfig = input.config
+            ${ toolFunctionWithInstances.parseAndCallFunction[Api]('api, 'input, 'args, 'config) }
+          },
+        )
       }
-
-  private def buildInvocation[Api: Type](
-      m: Symbol,
-      params: List[ParamRepr],
-      hasParamList: Boolean,
-      errTpe: TypeRepr,
-      succTpe: TypeRepr,
-      apiExpr: Expr[Api],
-      inputExpr: Expr[McpToolInput],
-      argsExpr: Expr[Json],
-      decodedTerms: List[Term],
-  )(using Quotes): Expr[ZIO[Scope, McpError, McpToolResult]] =
-    params match {
-      case p :: rest =>
-        type T
-        given Type[T] = p.tpe.asTypeOf
-        val codec: Expr[McpParamCodec[T]] = codecExpr[T](m, p)
-        '{
-          $codec.decode($argsExpr, $inputExpr) match {
-            case Left(err)    => ZIO.fail(err)
-            case Right(value) => ${ buildInvocation[Api](m, rest, hasParamList, errTpe, succTpe, apiExpr, inputExpr, argsExpr, 'value.toTerm :: decodedTerms) }
-          }
-        }
-      case Nil =>
-        type E
-        type A
-        given Type[E] = errTpe.asTypeOf
-        given Type[A] = succTpe.asTypeOf
-        val select: Term = apiExpr.toTerm.select(m)
-        val callTerm: Term = if hasParamList then select.appliedToArgs(decodedTerms.reverse) else select
-        val call: Expr[ZIO[Scope, E, A]] = callTerm.asExprOf[ZIO[Scope, E, A]]
-        val success: Expr[McpResponseSchema.Success[A]] = summonResponse[McpResponseSchema.Success[A]](s"result of tool `${m.name}`")
-        val failure: Expr[McpResponseSchema.Failure[E]] = summonResponse[McpResponseSchema.Failure[E]](s"error of tool `${m.name}`")
-        '{ McpResponseSchema.run[E, A]($call, $success, $failure) }
     }
-
-  private def summonFieldCodec[T: Type](what: String)(using Quotes): Expr[McpFieldParamCodec[T]] =
-    Expr.summon[McpFieldParamCodec[T]].getOrElse(report.errorAndAbort(s"McpDerive: no given oxygen.mcp.domain.McpFieldParamCodec[${Type.show[T]}] for $what"))
+  }
 
   private def summonResponse[T: Type](what: String)(using Quotes): Expr[T] =
     Expr.summon[T].getOrElse(report.errorAndAbort(s"McpDerive: no given ${TypeRepr.of[T].showAnsiCode} for $what"))
