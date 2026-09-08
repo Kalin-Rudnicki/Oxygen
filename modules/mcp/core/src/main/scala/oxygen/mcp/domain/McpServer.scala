@@ -30,7 +30,11 @@ final class McpServer(handlers: Map[String, McpMethodHandler[?, ?]], exposeInter
 }
 object McpServer {
 
-  /** Assemble the server from its config + an applied tool provider (wiring the supported method handlers). */
+  /**
+    * Assemble the server from its config + an applied tool provider (wiring the supported method handlers).
+    * The `provider` must have been `init`-ed in a [[zio.Scope]] that outlives the server (a provider may
+    * register finalizers); the blessed path is [[layer]], which ties that scope to the app's lifetime.
+    */
   def build(config: Config, provider: McpToolProvider.Applied): McpServer =
     McpServer(
       List[McpMethodHandler[?, ?]](

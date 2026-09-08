@@ -88,7 +88,7 @@ object McpDeriveSpec extends OxygenSpecDefault {
   private object LivePlain extends Plain {
     override def raw(t: McpAuth[RawTok]): URIO[Scope, String] = ZIO.succeed(t.unwrap.value)
   }
-  private val plainServer: UIO[McpServer] = serverFor(McpTools.empty.add[Plain], ZLayer.succeed[Plain](LivePlain))
+  private val plainServer: URIO[Scope, McpServer] = serverFor(McpTools.empty.add[Plain], ZLayer.succeed[Plain](LivePlain))
 
   private val cfg: McpServer.Config =
     McpServer.Config(
@@ -105,20 +105,21 @@ object McpDeriveSpec extends OxygenSpecDefault {
   private def appliedTools[Api](tools: McpTools[Api], impl: ULayer[Api]): UIO[AppliedMcpTools] =
     ZIO.scoped(tools.toLayer.build.map(_.get[AppliedMcpTools])).provideLayer(impl)
 
-  private def mkServer(tools: AppliedMcpTools): UIO[McpServer] =
-    ZIO.scoped(McpToolProvider.NoPreFilter.init(tools.arraySeq)).orDie.map(McpServer.build(cfg, _))
+  // The provider is `init`-ed into the test's Scope (not one closed before use) — the correct lifetime.
+  private def mkServer(tools: AppliedMcpTools): URIO[Scope, McpServer] =
+    McpToolProvider.NoPreFilter.init(tools.arraySeq).orDie.map(McpServer.build(cfg, _))
 
-  private def serverFor[Api](tools: McpTools[Api], impl: ULayer[Api]): UIO[McpServer] =
+  private def serverFor[Api](tools: McpTools[Api], impl: ULayer[Api]): URIO[Scope, McpServer] =
     appliedTools(tools, impl).flatMap(mkServer)
 
   private val calcAppliedTools: UIO[AppliedMcpTools] = appliedTools(McpTools.empty.add[Calculator], calcLayer)
   private val securedAppliedTools: UIO[AppliedMcpTools] = appliedTools(McpTools.empty.add[Secured], securedLayer)
-  private val calcServer: UIO[McpServer] = serverFor(McpTools.empty.add[Calculator], calcLayer)
-  private val securedServer: UIO[McpServer] = serverFor(McpTools.empty.add[Secured], securedLayer)
+  private val calcServer: URIO[Scope, McpServer] = serverFor(McpTools.empty.add[Calculator], calcLayer)
+  private val securedServer: URIO[Scope, McpServer] = serverFor(McpTools.empty.add[Secured], securedLayer)
   private val typedAppliedTools: UIO[AppliedMcpTools] = appliedTools(McpTools.empty.add[Typed], typedLayer)
-  private val typedServer: UIO[McpServer] = serverFor(McpTools.empty.add[Typed], typedLayer)
-  private val failyServer: UIO[McpServer] = serverFor(McpTools.empty.add[Faily], failyLayer)
-  private val guardedServer: UIO[McpServer] = serverFor(McpTools.empty.add[Guarded], guardedLayer)
+  private val typedServer: URIO[Scope, McpServer] = serverFor(McpTools.empty.add[Typed], typedLayer)
+  private val failyServer: URIO[Scope, McpServer] = serverFor(McpTools.empty.add[Faily], failyLayer)
+  private val guardedServer: URIO[Scope, McpServer] = serverFor(McpTools.empty.add[Guarded], guardedLayer)
 
   private val meta: String = """{ "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} }"""
 

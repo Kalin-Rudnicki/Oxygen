@@ -45,14 +45,15 @@ object NoteMcpSpec extends OxygenSpecDefault {
       exposeInternalErrors = false,
     )
 
-  private def newServer: ZIO[Any, Nothing, McpServer] =
-    ZIO
-      .scoped {
-        McpTools.empty.add[NoteApi].toLayer.build
-          .flatMap(env => McpToolProvider.NoPreFilter.init(env.get[AppliedMcpTools].arraySeq))
-          .map(McpServer.build(config, _))
-      }
-      .provideLayer(NoteApiImpl.layer)
+  // Built into the test's Scope (not one closed before use) so the provider's lifetime is correct.
+  private def newServer: URIO[Scope, McpServer] =
+    McpTools.empty
+      .add[NoteApi]
+      .toLayer
+      .build
+      .flatMap(env => McpToolProvider.NoPreFilter.init(env.get[AppliedMcpTools].arraySeq))
+      .map(McpServer.build(config, _))
+      .provideSomeLayer[Scope](NoteApiImpl.layer)
       .orDie
 
   /** Dispatch a request body. `Left` is an escaped auth (special) error; `Right` is the response envelope. */

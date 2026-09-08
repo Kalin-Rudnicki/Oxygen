@@ -40,9 +40,10 @@ object McpHttpSpec extends OxygenSpecDefault {
   // `FilterRequiredAuth`: auth-required tools are hidden from an unauthenticated `tools/list` and gated on
   // `tools/call` (a missing principal -> Unauthorized -> 401). The HTTP layer does no token validation — a
   // present bearer is simply threaded through as the principal.
-  private val serverZ: UIO[McpServer] = {
+  // The provider is `init`-ed into the test's Scope (not one closed before use) — the correct lifetime.
+  private val serverZ: URIO[Scope, McpServer] = {
     val tools = AppliedMcpTools(Growable.many(List(tool("open", requiresAuth = false), tool("secure", requiresAuth = true)).map(_.apply(LiveApi))))
-    ZIO.scoped(McpToolProvider.FilterRequiredAuth.init(tools.arraySeq)).orDie.map(McpServer.build(config, _))
+    McpToolProvider.FilterRequiredAuth.init(tools.arraySeq).orDie.map(McpServer.build(config, _))
   }
 
   private def mcpEndpoint(srv: McpServer): AppliedEndpoint =
@@ -108,7 +109,7 @@ object McpHttpSpec extends OxygenSpecDefault {
       test("POST /mcp tools/call on an auth-required tool with an empty/whitespace bearer is still a 401") {
         val body = s"""{ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "secure", "arguments": {}, "_meta": $meta } }"""
         // `postTo` sends `Authorization: Bearer <b>`; "" -> "Bearer ", " " -> "Bearer  ", "\t" -> "Bearer \t".
-        def statusFor(b: String): UIO[Status] = serverZ.flatMap(srv => postTo(mcpEndpoint(srv), Some(b), body)).map(_.status)
+        def statusFor(b: String): URIO[Scope, Status] = serverZ.flatMap(srv => postTo(mcpEndpoint(srv), Some(b), body)).map(_.status)
         for {
           empty <- statusFor("")
           spaces <- statusFor("   ")

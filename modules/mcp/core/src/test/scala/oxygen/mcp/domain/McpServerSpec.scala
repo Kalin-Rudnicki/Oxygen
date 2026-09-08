@@ -81,15 +81,17 @@ object McpServerSpec extends OxygenSpecDefault {
       exposeInternalErrors = false,
     )
 
-  private val serverZ: UIO[McpServer] = {
+  // NOTE: the provider is `init`-ed into the *test's* Scope (not a scope closed before use) so a provider
+  // that registers finalizers would live for the whole test — the correct lifetime, per `McpServer.layer`.
+  private val serverZ: URIO[Scope, McpServer] = {
     val tools = AppliedMcpTools(Growable.many(List(reportTool.apply(LiveWeather), boomTool.apply(LiveWeather))))
-    ZIO.scoped(McpToolProvider.NoPreFilter.init(tools.arraySeq)).orDie.map(McpServer.build(cfg, _))
+    McpToolProvider.NoPreFilter.init(tools.arraySeq).orDie.map(McpServer.build(cfg, _))
   }
 
   /** A one-tool server hosting `explode`, built with `exposeInternalErrors` set as given. */
-  private def explodeServer(exposeInternalErrors: Boolean): UIO[McpServer] = {
+  private def explodeServer(exposeInternalErrors: Boolean): URIO[Scope, McpServer] = {
     val tools = AppliedMcpTools(Growable.single(explodeTool.apply(LiveWeather)))
-    ZIO.scoped(McpToolProvider.NoPreFilter.init(tools.arraySeq)).orDie.map(McpServer.build(cfg.copy(exposeInternalErrors = exposeInternalErrors), _))
+    McpToolProvider.NoPreFilter.init(tools.arraySeq).orDie.map(McpServer.build(cfg.copy(exposeInternalErrors = exposeInternalErrors), _))
   }
 
   private def metaJson(version: String): String =
