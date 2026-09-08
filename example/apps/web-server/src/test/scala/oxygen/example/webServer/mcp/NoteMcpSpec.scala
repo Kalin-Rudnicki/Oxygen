@@ -2,6 +2,7 @@ package oxygen.example.webServer.mcp
 
 import oxygen.json.*
 import oxygen.mcp.api.model.*
+import oxygen.mcp.api.model.request.RootServerRequest
 import oxygen.mcp.api.model.response.*
 import oxygen.mcp.domain.*
 import oxygen.mcp.domain.model.*
@@ -23,9 +24,10 @@ object NoteMcpSpec extends OxygenSpecDefault {
   // A derived tool's typed error `E` is forced into a protocol `McpError` (see `McpResponseSchema.Failure`).
   // A consumer overrides the generic default to map its domain error onto the right protocol error — here a
   // `NoteError.NotFound` -> `McpError.InvalidParams` naming the offending `id`.
-  private given McpResponseSchema.Failure[NoteError] = { case NoteError.NotFound(id) =>
-    McpError.InvalidParams("id", s"note not found: $id")
-  }
+  private given McpToolResponseSchema.Failure[NoteError] = (_, e) =>
+    e match {
+      case NoteError.NotFound(id) => McpError.InvalidParams("id", s"note not found: $id")
+    }
 
   private given DeriveMcp[NoteApi] = DeriveMcp.derived[NoteApi]
 
@@ -45,18 +47,27 @@ object NoteMcpSpec extends OxygenSpecDefault {
   private def newServer: ZIO[Any, Nothing, McpServer] =
     ZIO
       .scoped {
-        McpTools.empty.add[NoteApi].toLayer.build.map(env => McpServer(env.get[AppliedMcpTools], config))
+        McpTools.empty.add[NoteApi].toLayer.build
+          .flatMap(env => McpToolProvider.NoPreFilter.init(env.get[AppliedMcpTools].arraySeq))
+          .map(McpServer(_, config))
       }
       .provideLayer(NoteApiImpl.layer)
+      .orDie
 
   private def dispatch(server: McpServer, method: String, params: String): UIO[Either[McpError, Json]] = {
-    val body = s"""{ "jsonrpc": "2.0", "id": 1, "method": "$method", "params": $params }"""
-    ZIO.scoped(ZIO.fromEither(McpCodec.decodeRequest(body)).orDieWith(e => new RuntimeException(e.toString)).flatMap(server.dispatch(_, None)))
+    val bodyStr = s"""{ "jsonrpc": "2.0", "id": 1, "method": "$method", "params": $params }"""
+    val parsed: Either[McpError, RootServerRequest] =
+      Json.parse(bodyStr).leftMap(e => McpError.ParseError(e.toString)).flatMap(RootServerRequest.fromJson)
+    ZIO.scoped {
+      ZIO.fromEither(parsed).orDieWith(e => new RuntimeException(e.toString)).flatMap { req =>
+        server.dispatch(req, None).either.map(_.map(_.unwrap))
+      }
+    }
   }
 
   private def listTools(server: McpServer): UIO[List[Tool]] =
     dispatch(server, "tools/list", s"""{ "_meta": $meta }""").map {
-      case Right(payload) => JsonSchema[ListToolsResponse].jsonCodec.decoder.decodeJsonString(payload.showCompact).map(_.tools).getOrElse(Nil)
+      case Right(payload) => JsonSchema[ListToolsResponse].jsonCodec.decoder.decodeJsonString(payload.showCompact).map(_.tools.toList).getOrElse(Nil)
       case Left(err)      => throw new AssertionError(s"tools/list protocol error: $err")
     }
 

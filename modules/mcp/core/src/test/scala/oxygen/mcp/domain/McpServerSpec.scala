@@ -29,15 +29,15 @@ object McpServerSpec extends OxygenSpecDefault {
         annotations = None,
         icons = None,
       ),
-      requiresAuth = false,
+      authType = ToolAuthType.NoAuth,
       handle = api =>
         input => {
           val city = input.arguments.value.collectFirst { case ("city", Json.Str(s)) => s }.getOrElse("?")
-          ZIO.succeed(McpToolResult.text(api.report(city)))
+          ZIO.succeed(McpToolResult.text(api.report(city), isError = false))
         },
     )
 
-  // A tool whose handler fails its (typed) `McpError` channel — surfaces as a `Left` protocol error.
+  // A tool whose handler fails its (typed) `McpError` channel — surfaces as a protocol error.
   private val boomTool: McpTool[Weather] =
     McpTool[Weather](
       tool = API.response.Tool(
@@ -49,23 +49,25 @@ object McpServerSpec extends OxygenSpecDefault {
         annotations = None,
         icons = None,
       ),
-      requiresAuth = false,
+      authType = ToolAuthType.NoAuth,
       handle = _ => _ => ZIO.fail(McpError.Forbidden(List("admin"))),
     )
 
-  private val server: McpServer =
-    McpServer(
-      tools = AppliedMcpTools(Growable.many(List(reportTool.apply(LiveWeather), boomTool.apply(LiveWeather)))),
-      config = McpServer.Config(
-        supportedVersions = List(API.ProtocolVersion.V2026_07_28),
-        capabilities = API.response.ServerCapabilities(None, None, None, None, None, Some(API.response.ServerCapabilities.Tools(None)), None),
-        serverInfo = Some(API.Implementation("oxygen-mcp-test", None, "0.1.0", None, None, None)),
-        instructions = None,
-        discoverTtlMs = 0L,
-        listTtlMs = 0L,
-        cacheScope = API.response.CacheScope.Private,
-      ),
+  private val cfg: McpServer.Config =
+    McpServer.Config(
+      supportedVersions = List(API.ProtocolVersion.V2026_07_28),
+      capabilities = API.response.ServerCapabilities(None, None, None, None, None, Some(API.response.ServerCapabilities.Tools(None)), None),
+      serverInfo = Some(API.Implementation("oxygen-mcp-test", None, "0.1.0", None, None, None)),
+      instructions = None,
+      discoverTtlMs = 0L,
+      listTtlMs = 0L,
+      cacheScope = API.response.CacheScope.Private,
     )
+
+  private val serverZ: UIO[McpServer] = {
+    val tools = AppliedMcpTools(Growable.many(List(reportTool.apply(LiveWeather), boomTool.apply(LiveWeather))))
+    ZIO.scoped(McpToolProvider.NoPreFilter.init(tools.arraySeq)).orDie.map(McpServer(_, cfg))
+  }
 
   private def metaJson(version: String): String =
     s"""{ "io.modelcontextprotocol/protocolVersion": "$version", "io.modelcontextprotocol/clientCapabilities": {} }"""
@@ -73,15 +75,26 @@ object McpServerSpec extends OxygenSpecDefault {
   private def body(method: String, params: String): String =
     s"""{ "jsonrpc": "2.0", "id": 1, "method": "$method", "params": $params }"""
 
+  // Decode + dispatch a request body, yielding the result payload (`Right`) or the protocol error (`Left`).
+  private def dispatch(srv: McpServer, method: String, params: String): UIO[Either[McpError, Json]] = {
+    val parsed: Either[McpError, API.request.RootServerRequest] =
+      Json.parse(body(method, params)).leftMap(e => McpError.ParseError(e.toString)).flatMap(API.request.RootServerRequest.fromJson)
+    ZIO.scoped {
+      ZIO.fromEither(parsed).orDieWith(e => new RuntimeException(e.toString)).flatMap { req =>
+        srv.dispatch(req, None).either.map(_.map(_.unwrap))
+      }
+    }
+  }
+
   private def decodeResult[A: JsonSchema](payload: Json): Either[String, A] =
     JsonSchema[A].jsonCodec.decoder.decodeJsonString(payload.showCompact).leftMap(_.toString)
 
   override def testSpec: TestSpec =
     suite("McpServerSpec")(
       test("server/discover advertises the supported version + server info") {
-        val req = McpCodec.decodeRequest(body("server/discover", s"""{ "_meta": ${metaJson("2026-07-28")} }"""))
         for {
-          outcome <- ZIO.scoped(ZIO.fromEither(req).orDieWith(e => new RuntimeException(e.toString)).flatMap(server.dispatch(_, None)))
+          srv <- serverZ
+          outcome <- dispatch(srv, "server/discover", s"""{ "_meta": ${metaJson("2026-07-28")} }""")
         } yield assertTrue(
           outcome.map(decodeResult[API.response.ServerDiscoverResponse]) == Right(
             Right(
@@ -99,18 +112,18 @@ object McpServerSpec extends OxygenSpecDefault {
         )
       },
       test("tools/list returns the registered tool") {
-        val req = McpCodec.decodeRequest(body("tools/list", s"""{ "_meta": ${metaJson("2026-07-28")} }"""))
         for {
-          outcome <- ZIO.scoped(ZIO.fromEither(req).orDieWith(e => new RuntimeException(e.toString)).flatMap(server.dispatch(_, None)))
+          srv <- serverZ
+          outcome <- dispatch(srv, "tools/list", s"""{ "_meta": ${metaJson("2026-07-28")} }""")
         } yield assertTrue(
           outcome.map(p => decodeResult[API.response.ListToolsResponse](p).map(_.tools.map(_.name))) == Right(Right(List("get_weather", "boom"))),
         )
       },
       test("tools/call decodes, dispatches through the handler, and renders the result") {
         val params = s"""{ "name": "get_weather", "arguments": { "city": "Boston" }, "_meta": ${metaJson("2026-07-28")} }"""
-        val req = McpCodec.decodeRequest(body("tools/call", params))
         for {
-          outcome <- ZIO.scoped(ZIO.fromEither(req).orDieWith(e => new RuntimeException(e.toString)).flatMap(server.dispatch(_, None)))
+          srv <- serverZ
+          outcome <- dispatch(srv, "tools/call", params)
         } yield assertTrue(
           outcome.map(decodeResult[API.response.CallToolResponse]) == Right(
             Right(API.response.CallToolResponse(
@@ -122,24 +135,24 @@ object McpServerSpec extends OxygenSpecDefault {
           ),
         )
       },
-      test("tools/call whose handler fails its McpError channel surfaces as a Left protocol error") {
+      test("tools/call whose handler fails its McpError channel surfaces as a protocol error") {
         val params = s"""{ "name": "boom", "arguments": {}, "_meta": ${metaJson("2026-07-28")} }"""
-        val req = McpCodec.decodeRequest(body("tools/call", params))
         for {
-          outcome <- ZIO.scoped(ZIO.fromEither(req).orDieWith(e => new RuntimeException(e.toString)).flatMap(server.dispatch(_, None)))
+          srv <- serverZ
+          outcome <- dispatch(srv, "tools/call", params)
         } yield assertTrue(outcome == Left(McpError.Forbidden(List("admin"))))
       },
       test("tools/call for an unknown tool is an InvalidTool protocol error") {
         val params = s"""{ "name": "does_not_exist", "arguments": {}, "_meta": ${metaJson("2026-07-28")} }"""
-        val req = McpCodec.decodeRequest(body("tools/call", params))
         for {
-          outcome <- ZIO.scoped(ZIO.fromEither(req).orDieWith(e => new RuntimeException(e.toString)).flatMap(server.dispatch(_, None)))
+          srv <- serverZ
+          outcome <- dispatch(srv, "tools/call", params)
         } yield assertTrue(outcome == Left(McpError.InvalidTool("does_not_exist")))
       },
       test("an unsupported protocol version is rejected") {
-        val req = McpCodec.decodeRequest(body("tools/list", s"""{ "_meta": ${metaJson("1999-01-01")} }"""))
         for {
-          outcome <- ZIO.scoped(ZIO.fromEither(req).orDieWith(e => new RuntimeException(e.toString)).flatMap(server.dispatch(_, None)))
+          srv <- serverZ
+          outcome <- dispatch(srv, "tools/list", s"""{ "_meta": ${metaJson("1999-01-01")} }""")
         } yield assertTrue(
           outcome match {
             case Left(_: McpError.UnsupportedProtocolVersion) => true
@@ -150,10 +163,9 @@ object McpServerSpec extends OxygenSpecDefault {
       test("a JSON-RPC error renders with the request id and error code") {
         val id = API.RequestId.wrap(Json.number(1))
         val rendered = McpCodec.renderResponse(id, Left(McpError.InvalidTool("x")))
-        val expected = JsonSchema[API.response.ErrorResponse].jsonCodec.encoder.encodeJsonStringCompact(
-          API.response.ErrorResponse(API.JsonRpcVersion.V2, id, API.response.JsonRpcError(RpcErrorCode.InvalidParams.code, "invalid tool 'x'", None)),
-        )
-        assertTrue(rendered.showCompact == expected)
+        val expected =
+          API.response.ErrorResponse(API.JsonRpcVersion.V2, id, API.response.JsonRpcError(RpcErrorCode.InvalidParams.code, "invalid tool 'x'", None))
+        assertTrue(rendered == expected)
       },
     )
 

@@ -4,6 +4,7 @@ import oxygen.json.*
 import oxygen.mcp.api.model as API
 import oxygen.mcp.domain.*
 import oxygen.mcp.domain.model.*
+import oxygen.mcp.typeclass.*
 import oxygen.predef.test.*
 import oxygen.schema.{JsonSchema, PlainTextSchema}
 import zio.*
@@ -35,7 +36,7 @@ object McpDeriveSpec extends OxygenSpecDefault {
   // error -> `McpError.Unauthorized`), demonstrating a consumer overriding the generic default.
   private final case class Denied(reason: String)
   private object Denied {
-    given McpResponseSchema.Failure[Denied] = d => McpError.Unauthorized(d.reason)
+    given McpToolResponseSchema.Failure[Denied] = (_, d) => McpError.Unauthorized(d.reason)
   }
   private trait Guarded derives DeriveMcp {
     def secret(n: Int): ZIO[Scope, Denied, Int]
@@ -45,46 +46,50 @@ object McpDeriveSpec extends OxygenSpecDefault {
   }
   private val guardedLayer: ULayer[Guarded] = ZLayer.succeed[Guarded](LiveGuarded)
 
-  // A trait whose tools take the authenticated caller (injected, not decoded from args).
+  // A trait whose tools take the authenticated caller (injected, not decoded from args). The principal is
+  // the bare bearer token ([[McpPrincipal]] <: String); `unwrap` is that token.
   private trait Secured derives DeriveMcp {
     def whoami(principal: McpPrincipal): URIO[Scope, String]
     def maybeWho(who: Option[McpPrincipal]): URIO[Scope, String]
   }
   private object LiveSecured extends Secured {
-    override def whoami(principal: McpPrincipal): URIO[Scope, String] = ZIO.succeed(principal.subject)
-    override def maybeWho(who: Option[McpPrincipal]): URIO[Scope, String] = ZIO.succeed(who.fold("anon")(_.subject))
+    override def whoami(principal: McpPrincipal): URIO[Scope, String] = ZIO.succeed(principal.unwrap)
+    override def maybeWho(who: Option[McpPrincipal]): URIO[Scope, String] = ZIO.succeed(who.fold("anon")(_.unwrap))
   }
   private val securedLayer: ULayer[Secured] = ZLayer.succeed[Secured](LiveSecured)
 
   // A consumer's OWN typed caller: any type with a `McpPrincipalDecoder` is injected + auth-requiring,
   // exactly like `McpPrincipal` — tools take the domain type directly instead of the generic principal.
-  private final case class Caller(name: String, canRead: Boolean)
+  // Here it's decoded straight from the bearer token; an empty token is a decode failure.
+  private final case class Caller(name: String)
   private object Caller {
     given McpPrincipalDecoder[Caller] =
-      McpPrincipalDecoder.fromReason(p => if p.subject.isEmpty then Left("empty subject") else Right(Caller(p.subject, p.scopes.contains("read"))))
+      McpPrincipalDecoder[McpPrincipal].mapOrFailMessage(p => if p.unwrap.isEmpty then Left("empty subject") else Right(Caller(p.unwrap)))
   }
   private trait Typed derives DeriveMcp {
     def hello(caller: Caller): URIO[Scope, String]
     def maybeHello(caller: Option[Caller], punct: String): URIO[Scope, String]
   }
   private object LiveTyped extends Typed {
-    override def hello(caller: Caller): URIO[Scope, String] = ZIO.succeed(s"hello ${caller.name} read=${caller.canRead}")
+    override def hello(caller: Caller): URIO[Scope, String] = ZIO.succeed(s"hello ${caller.name}")
     override def maybeHello(caller: Option[Caller], punct: String): URIO[Scope, String] = ZIO.succeed(caller.fold("hello anon")(c => s"hello ${c.name}") + punct)
   }
   private val typedLayer: ULayer[Typed] = ZLayer.succeed[Typed](LiveTyped)
 
-  // A caller type decoded straight from the raw bearer via its PlainTextSchema (`fromPlainText`).
+  // A caller type decoded straight from the raw bearer via its PlainTextSchema. The `McpAuth[...]` wrapper is
+  // the "inject this, decoded from the bearer" marker: the auto `plainText` given supplies
+  // `McpPrincipalDecoder[McpAuth[RawTok]]` from RawTok's PlainTextSchema (a bare `RawTok` param would be a
+  // model-supplied field, not an injected caller).
   private final case class RawTok(value: String)
   private object RawTok {
     given PlainTextSchema[RawTok] =
       PlainTextSchema.string.transformOrFail[RawTok](s => if s.startsWith("tok-") then Right(RawTok(s)) else Left(s"not a tok: $s"), _.value)
-    given McpPrincipalDecoder[RawTok] = McpPrincipalDecoder.fromPlainText[RawTok]
   }
   private trait Plain derives DeriveMcp {
-    def raw(t: RawTok): URIO[Scope, String]
+    def raw(t: McpAuth[RawTok]): URIO[Scope, String]
   }
   private object LivePlain extends Plain {
-    override def raw(t: RawTok): URIO[Scope, String] = ZIO.succeed(t.value)
+    override def raw(t: McpAuth[RawTok]): URIO[Scope, String] = ZIO.succeed(t.unwrap.value)
   }
   private val plainServer: UIO[McpServer] = serverFor(McpTools.empty.add[Plain], ZLayer.succeed[Plain](LivePlain))
 
@@ -103,8 +108,11 @@ object McpDeriveSpec extends OxygenSpecDefault {
   private def appliedTools[Api](tools: McpTools[Api], impl: ULayer[Api]): UIO[AppliedMcpTools] =
     ZIO.scoped(tools.toLayer.build.map(_.get[AppliedMcpTools])).provideLayer(impl)
 
+  private def mkServer(tools: AppliedMcpTools): UIO[McpServer] =
+    ZIO.scoped(McpToolProvider.NoPreFilter.init(tools.arraySeq)).orDie.map(McpServer(_, cfg))
+
   private def serverFor[Api](tools: McpTools[Api], impl: ULayer[Api]): UIO[McpServer] =
-    appliedTools(tools, impl).map(McpServer(_, cfg))
+    appliedTools(tools, impl).flatMap(mkServer)
 
   private val calcAppliedTools: UIO[AppliedMcpTools] = appliedTools(McpTools.empty.add[Calculator], calcLayer)
   private val securedAppliedTools: UIO[AppliedMcpTools] = appliedTools(McpTools.empty.add[Secured], securedLayer)
@@ -117,12 +125,20 @@ object McpDeriveSpec extends OxygenSpecDefault {
 
   private val meta: String = """{ "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} }"""
 
-  private def callAs(srv: McpServer, name: String, args: String, principal: Option[McpPrincipal]): ZIO[Any, Nothing, Either[McpError, Json]] = {
-    val body = s"""{ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "$name", "arguments": $args, "_meta": $meta } }"""
-    ZIO.scoped(ZIO.fromEither(McpCodec.decodeRequest(body)).orDieWith(e => new RuntimeException(e.toString)).flatMap(srv.dispatch(_, principal)))
-  }
+  // A test bearer principal — the raw token behind the `Bearer ` scheme the HTTP layer strips.
+  private def principalOf(token: String): McpPrincipal = McpPrincipal.decodeOption(s"Bearer $token").get
+  private val alice: McpPrincipal = principalOf("alice")
 
-  private val alice: McpPrincipal = McpPrincipal("alice", Set("read"), "tok", Json.obj())
+  private def callAs(srv: McpServer, name: String, args: String, principal: Option[McpPrincipal]): UIO[Either[McpError, Json]] = {
+    val bodyStr = s"""{ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "$name", "arguments": $args, "_meta": $meta } }"""
+    val parsed: Either[McpError, API.request.RootServerRequest] =
+      Json.parse(bodyStr).leftMap(e => McpError.ParseError(e.toString)).flatMap(API.request.RootServerRequest.fromJson)
+    ZIO.scoped {
+      ZIO.fromEither(parsed).orDieWith(e => new RuntimeException(e.toString)).flatMap { req =>
+        srv.dispatch(req, principal).either.map(_.map(_.unwrap))
+      }
+    }
+  }
 
   private def decodeCall(payload: Json): Either[String, API.response.CallToolResponse] =
     JsonSchema[API.response.CallToolResponse].jsonCodec.decoder.decodeJsonString(payload.showCompact).leftMap(_.toString)
@@ -204,8 +220,8 @@ object McpDeriveSpec extends OxygenSpecDefault {
         } yield {
           val byName = tools.arraySeq.map(t => t.tool.name -> t).toMap
           assertTrue(
-            byName("whoami").requiresAuth,
-            !byName("maybeWho").requiresAuth,
+            byName("whoami").authType.requiresAuth,
+            !byName("maybeWho").authType.requiresAuth,
             // the principal is injected, not an input-schema property
             !byName("whoami").tool.inputSchema.toString.contains("principal"),
             who == List("alice"),
@@ -229,19 +245,19 @@ object McpDeriveSpec extends OxygenSpecDefault {
           srv <- typedServer
           hi <- callText(srv, "hello", "{}", Some(alice))
           anon <- callAs(srv, "hello", "{}", None)
-          bad <- callAs(srv, "hello", "{}", Some(alice.copy(subject = "")))
+          bad <- callAs(srv, "hello", "{}", Some(principalOf("")))
           maybeAnon <- callText(srv, "maybeHello", "{ \"punct\": \"!\" }", None)
           maybeAlice <- callText(srv, "maybeHello", "{ \"punct\": \"?\" }", Some(alice))
         } yield {
           val byName = tools.arraySeq.map(t => t.tool.name -> t).toMap
           assertTrue(
-            byName("hello").requiresAuth,
-            !byName("maybeHello").requiresAuth,
+            byName("hello").authType.requiresAuth,
+            !byName("maybeHello").authType.requiresAuth,
             // the typed caller is injected, not an input-schema property; the real arg still is
             !byName("hello").tool.inputSchema.toString.contains("caller"),
             !byName("maybeHello").tool.inputSchema.toString.contains("caller"),
             byName("maybeHello").tool.inputSchema.toString.contains("punct"),
-            hi == List("hello alice read=true"),
+            hi == List("hello alice"),
             anon == Left(McpError.Unauthorized("authentication required")),
             bad == Left(McpError.Unauthorized("empty subject")),
             maybeAnon == List("hello anon!"),
@@ -249,11 +265,11 @@ object McpDeriveSpec extends OxygenSpecDefault {
           )
         }
       },
-      test("fromPlainText decodes the raw bearer through the type's PlainTextSchema") {
+      test("FromPlainText decodes the raw bearer through the type's PlainTextSchema") {
         for {
           srv <- plainServer
-          ok <- callText(srv, "raw", "{}", Some(alice.copy(token = "tok-123")))
-          bad <- callAs(srv, "raw", "{}", Some(alice.copy(token = "nope")))
+          ok <- callText(srv, "raw", "{}", Some(principalOf("tok-123")))
+          bad <- callAs(srv, "raw", "{}", Some(principalOf("nope")))
         } yield assertTrue(ok == List("tok-123"), bad == Left(McpError.Unauthorized("not a tok: nope")))
       },
       test("an Option[McpPrincipal] param is injected and does not require auth") {
@@ -263,7 +279,7 @@ object McpDeriveSpec extends OxygenSpecDefault {
           named <- callText(srv, "maybeWho", "{}", Some(alice))
         } yield assertTrue(anon == List("anon"), named == List("alice"))
       },
-      test("a ZIO[Scope, E, A] tool's default Failure forces E into an InternalError protocol error") {
+      test("a ZIO[Scope, E, A] tool's default Failure renders E as an isError result (model-visible)") {
         for {
           srv <- failyServer
           ok <- callAs(srv, "risky", """{ "n": 3 }""", None)
@@ -272,8 +288,10 @@ object McpDeriveSpec extends OxygenSpecDefault {
           // success: E is not raised, A is encoded normally
           ok.map(decodeCall).map(_.map(r => (r.isError, r.content))) ==
             Right(Right((Some(false), List(API.response.ContentBlock.Text("6", None))))),
-          // typed failure: the default Failure maps E -> McpError.InternalError carrying its compact json
-          bad == Left(McpError.InternalError(Some("\"negative!\""))),
+          // typed failure: the default Failure renders E as a successful result with isError = true (SEP-1303) —
+          // the model sees it and can self-correct — rather than forcing a protocol error
+          bad.map(decodeCall).map(_.map(r => (r.isError, r.content))) ==
+            Right(Right((Some(true), List(API.response.ContentBlock.Text("negative!", None))))),
         )
       },
       test("a custom Failure forces the tool's E into a specific McpError (surfaces as a protocol error)") {
@@ -285,7 +303,7 @@ object McpDeriveSpec extends OxygenSpecDefault {
           // success: A is encoded normally
           ok.map(decodeCall).map(_.map(r => (r.isError, r.content))) ==
             Right(Right((Some(false), List(API.response.ContentBlock.Text("3", None))))),
-          // typed failure: the custom Failure[Denied] -> McpError.Unauthorized, out `Left` from dispatch
+          // typed failure: the custom Failure[Denied] -> McpError.Unauthorized, out the error channel
           bad == Left(McpError.Unauthorized("no negatives")),
         )
       },
