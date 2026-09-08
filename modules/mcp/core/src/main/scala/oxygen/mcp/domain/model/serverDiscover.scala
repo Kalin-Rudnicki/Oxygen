@@ -7,7 +7,6 @@ import oxygen.mcp.typeclass.*
 
 /** The typed `server/discover` request — the stateless init handshake; its params carry only `_meta`. */
 final case class ServerDiscoverRequest(
-    version: JsonRpcVersion,
     id: RequestId,
     _meta: API.request.RequestMeta,
 )
@@ -15,12 +14,12 @@ object ServerDiscoverRequest {
 
   given McpRequestCodec[ServerDiscoverRequest] =
     new McpRequestCodec[ServerDiscoverRequest] {
-      override val method: McpMethod = McpMethod.ServerDiscover
+      override val method: String = McpMethod.ServerDiscover.method
       override def decode(raw: RootServerRequest, principal: Option[McpPrincipal]): Either[McpError, ServerDiscoverRequest] =
         for {
           id <- raw.id.toRight { McpError.InvalidRequest("Missing required `id` field") }
           _meta <- raw._meta.toRight { McpError.InvalidRequest("Missing required `_meta` field") }
-        } yield ServerDiscoverRequest(raw.version, id, _meta)
+        } yield ServerDiscoverRequest(id, _meta)
     }
 
 }

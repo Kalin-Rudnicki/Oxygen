@@ -37,7 +37,9 @@ object McpError {
   sealed trait UnauthorizedKind extends McpError.SpecialKind
   sealed trait ForbiddenKind extends McpError.SpecialKind
 
-  ///////  ///////////////////////////////////////////////////////////////
+  //////////////////////////////////////////////////////////////////////////////////////////////////////
+  //      Cases
+  //////////////////////////////////////////////////////////////////////////////////////////////////////
 
   final case class ParseError(detail: String) extends McpError.ProtocolKind {
     override val code: RpcErrorCode = RpcErrorCode.ParseError
@@ -92,13 +94,13 @@ object McpError {
 
   /** No / invalid credentials — the HTTP layer answers `401` + `WWW-Authenticate`. */
   final case class Unauthorized(message: String) extends McpError.UnauthorizedKind {
-    override val code: RpcErrorCode = RpcErrorCode.InvalidRequest
+    override val code: RpcErrorCode = RpcErrorCode.Unauthorized
     override val data: Option[Json] = None
   }
 
   /** Authenticated but not permitted — the HTTP layer answers `403` + `WWW-Authenticate`. */
   final case class Forbidden(message: String) extends ForbiddenKind {
-    override val code: RpcErrorCode = RpcErrorCode.InvalidRequest
+    override val code: RpcErrorCode = RpcErrorCode.Forbidden
     override val data: Option[Json] = None
   }
 

@@ -32,7 +32,7 @@ sealed trait McpFieldParamCodec[A] {
     case None             => onMissingFromObject.toRight(McpError.InvalidParams(fieldName, s"Missing required field '$fieldName'"))
 
   /** Pair this field codec with a parameter name (+ `@mcpDoc`), producing the full named [[McpParamCodec]]. */
-  final def named(name: String, doc: Option[String] = None): McpParamCodec[A] =
+  final def named(name: String, doc: Option[String]): McpParamCodec[A] =
     McpParamCodec.Field(name, doc, this)
 
 }
@@ -85,7 +85,7 @@ object McpFieldParamCodecLowPriority {
 
   trait LowPriority2 {
 
-    /** The default field codec for any `A` with a `JsonSchema` — what [[oxygen.mcp.generic.McpDerive]] summons. */
+    /** The fallback field codec for any `A` with only a `PlainTextSchema` — via its derived `JsonSchema`. */
     given fromPlainTextSchema: [A: PlainTextSchema as schema] => McpFieldParamCodec[A] = McpFieldParamCodec.fromJsonSchema(using JsonSchema.fromPlainText[A])
 
   }

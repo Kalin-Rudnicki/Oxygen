@@ -16,7 +16,7 @@ import zio.*
   *     `tools/call` `arguments` and contributes an [[inputParam]] to the tool's `inputSchema`; or
   *   - injected — supplied from the [[McpToolInput]] rather than the arguments, and excluded from the
   *     input schema (`inputParam = None`): the authenticated caller as any type with a
-  *     [[McpPrincipalDecoder]] ([[principal]] / [[optionalPrincipal]]), or the whole [[toolInput]].
+  *     [[McpPrincipalDecoder]] ([[principal]] / [[optionalPrincipal]]), or the whole [[mcpToolInput]].
   */
 sealed trait McpParamCodec[A] {
 
@@ -68,7 +68,7 @@ object McpParamCodec extends McpParamCodecLowPriority.LowPriority1 {
   }
 
   object McpToolInputCodec extends McpParamCodec.Special[McpToolInput] {
-    override def authType: ToolAuthType = ToolAuthType.OptionalAuth // not a huge fan of this... maybe split `auth` out into a separate param?
+    override def authType: ToolAuthType = ToolAuthType.OptionalAuth
     override def decode(args: Json, input: McpToolInput): Either[McpError, McpToolInput] = input.asRight
   }
 

@@ -12,9 +12,8 @@ import scala.quoted.*
 import zio.*
 
 /**
-  * Derives one [[McpTool]] per abstract method of a trait `Api` — the decoupled replacement for v1's
-  * http-coupled `@mcp.tool` derivation, rebuilt on a proper codec layer that mirrors oxygen-http's
-  * generic derivation ([[oxygen.http.core.generic.RouteRepr]] / `DerivedServerEndpointImpl`):
+  * Derives one [[McpTool]] per abstract method of a trait `Api`, on a codec layer that mirrors
+  * oxygen-http's generic derivation ([[oxygen.http.core.generic.RouteRepr]] / `DerivedServerEndpointImpl`):
   *   - each parameter becomes an [[McpParamCodec]] (model-supplied json, or an injected principal /
   *     tool-input), which both contributes to the tool's `inputSchema` and decodes a `tools/call`;
   *   - the result is encoded through an [[McpToolResponseSchema.Success]] (for `A`) and, on a typed failure,
@@ -39,10 +38,17 @@ object McpDerive {
 
     if !apiSym.flags.is(Flags.Trait) then report.errorAndAbort(s"DeriveMcp.derived: ${apiTpe.showAnsiCode} must be a trait")
 
-    val methods: List[Symbol] =
-      apiSym.declaredMethods.filter(m => m.flags.is(Flags.Deferred) && m.paramSymss.sizeIs <= 1 && m.paramSymss.forall(_.forall(!_.isTypeParam)))
+    val methods: List[Symbol] = apiSym.declaredMethods.filter(_.flags.is(Flags.Deferred))
 
     if methods.isEmpty then report.errorAndAbort(s"DeriveMcp.derived: ${apiTpe.showAnsiCode} has no abstract tool methods")
+
+    // Every abstract method is a tool; abort (don't silently drop) on a shape the derivation can't handle.
+    methods.foreach { m =>
+      if m.paramSymss.sizeIs > 1 then
+        report.errorAndAbort(s"DeriveMcp.derived: tool method `${m.name}` must take a single (possibly empty) parameter list")
+      if m.paramSymss.exists(_.exists(_.isTypeParam)) then
+        report.errorAndAbort(s"DeriveMcp.derived: tool method `${m.name}` must not be generic (type parameters are not supported)")
+    }
 
     val derivedTools: List[Expr[McpTool[Api]]] = methods.map { m => toolExpr[Api](apiTpe, m) }
 

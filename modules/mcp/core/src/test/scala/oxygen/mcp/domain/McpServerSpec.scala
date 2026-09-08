@@ -177,11 +177,14 @@ object McpServerSpec extends OxygenSpecDefault {
           outcome <- dispatch(srv, "tools/list", s"""{ "_meta": ${metaJson("1999-01-01")} }""")
         } yield assertTrue(protocolError(outcome).exists(_.code == RpcErrorCode.UnsupportedProtocolVersion.code))
       },
-      test("McpPrincipal.decodeOption: case-insensitive scheme, rejects a missing/empty token") {
+      test("McpPrincipal.decodeOption: case-insensitive scheme, rejects a missing/empty/whitespace token") {
         assertTrue(
           McpPrincipal.decodeOption("Bearer abc").map(_.unwrap) == Some("abc"),
           McpPrincipal.decodeOption("bearer abc").map(_.unwrap) == Some("abc"), // scheme is case-insensitive
           McpPrincipal.decodeOption("Bearer ") == None, // empty token is NOT a principal
+          McpPrincipal.decodeOption("Bearer   ") == None, // whitespace-only token is NOT a principal
+          McpPrincipal.decodeOption("Bearer \t") == None, // ...including a tab
+          McpPrincipal.decodeOption("Bearer a b") == None, // an internal-whitespace token is rejected
           McpPrincipal.decodeOption("Bearer") == None, // no scheme separator
           McpPrincipal.decodeOption("Basic abc") == None, // wrong scheme
           McpPrincipal.decodeOption("") == None,
@@ -189,7 +192,7 @@ object McpServerSpec extends OxygenSpecDefault {
       },
       test("a JSON-RPC error renders with the request id and error code") {
         val id = API.RequestId.wrap(Json.number(1))
-        val rendered = McpCodec.renderResponse(id, Left(McpError.InvalidTool("x")))
+        val rendered = McpCodec.renderResponse(id, McpError.InvalidTool("x"))
         val expected =
           API.response.ErrorResponse(API.JsonRpcVersion.V2, id, API.response.JsonRpcError(RpcErrorCode.InvalidParams.code, "invalid tool 'x'", None))
         assertTrue(rendered == expected)

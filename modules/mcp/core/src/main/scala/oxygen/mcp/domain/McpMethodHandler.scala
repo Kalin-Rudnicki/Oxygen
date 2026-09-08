@@ -1,6 +1,5 @@
 package oxygen.mcp.domain
 
-import oxygen.mcp.api.model.McpMethod
 import oxygen.mcp.api.model as API
 import oxygen.mcp.domain.model.*
 import oxygen.mcp.typeclass.*
@@ -23,7 +22,7 @@ abstract class McpMethodHandler[TypedIn, TypedOut](using
     if supported.contains(meta.protocolVersion) then ZIO.unit
     else ZIO.fail { McpError.UnsupportedProtocolVersion(meta.protocolVersion, supported) }
 
-  final def method: McpMethod = requestCodec.method
+  final def method: String = requestCodec.method
 
   final def handle(rawIn: API.request.RootServerRequest, principal: Option[McpPrincipal]): ZIO[Scope, McpError, API.response.RootServerResponse] =
     for {

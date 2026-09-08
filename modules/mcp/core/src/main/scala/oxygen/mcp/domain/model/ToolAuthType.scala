@@ -1,9 +1,7 @@
 package oxygen.mcp.domain.model
 
-import oxygen.core.typeclass.StrictEnum
-
 /** Whether a derived tool's parameters require the caller to be authenticated. Ordered by "how much auth". */
-enum ToolAuthType derives StrictEnum {
+enum ToolAuthType {
 
   // Declaration order = increasing auth, so `Ordering.by(_.ordinal)` / `max` picks the strongest.
   case NoAuth, OptionalAuth, RequiredAuth

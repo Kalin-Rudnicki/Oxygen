@@ -5,7 +5,12 @@ import oxygen.predef.core.*
 import zio.*
 
 /**
-  * Serves the purpose of being able to filter tool visibility.
+  * The auth + tool-visibility seam. `mcp-core` does the ABSOLUTE MINIMUM: the built-ins gate only on token
+  * *presence* (a present bearer means "a token was sent", never "a valid token") and filter which tools an
+  * unauthenticated caller may see. A consumer that wants real validation (verify the token, check scopes,
+  * resolve a user) supplies its own `McpToolProvider` here — that is the intended and only place auth logic
+  * belongs; neither [[McpServer]] nor the HTTP transport validates anything.
+  *
   * Could also potentially dynamically add tools.
   */
 trait McpToolProvider {
@@ -61,9 +66,11 @@ object McpToolProvider {
     override protected final def initState(tools: ArraySeq[AppliedMcpTool]): RIO[Scope, BasicState] = ZIO.succeed { BasicState(tools) }
   }
 
+  /** No *list* filtering — every tool is listed regardless of auth — but a `requiresAuth` tool is still gated on token presence at call time. */
   case object NoPreFilter extends McpToolProvider.Basic {
     override protected def listTools(state: BasicState, principal: Option[McpPrincipal]): IO[McpError, ArraySeq[AppliedMcpTool]] = ZIO.succeed { state.allTools }
-    override protected def getTool(state: BasicState, toolName: String, principal: Option[McpPrincipal]): IO[McpError, AppliedMcpTool] = state.getTool(toolName)
+    override protected def getTool(state: BasicState, toolName: String, principal: Option[McpPrincipal]): IO[McpError, AppliedMcpTool] =
+      state.getTool(toolName, requestIsAuthed = principal.nonEmpty)
   }
 
   case object FilterRequiredAuth extends McpToolProvider.Basic {
@@ -80,7 +87,9 @@ object McpToolProvider {
       if principal.nonEmpty then state.getTool(toolName) else ZIO.fail { missingAuth }
   }
 
-  ///////  ///////////////////////////////////////////////////////////////
+  //////////////////////////////////////////////////////////////////////////////////////////////////////
+  //      Applied
+  //////////////////////////////////////////////////////////////////////////////////////////////////////
 
   trait Applied {
     def listTools(principal: Option[McpPrincipal]): IO[McpError, ArraySeq[AppliedMcpTool]]

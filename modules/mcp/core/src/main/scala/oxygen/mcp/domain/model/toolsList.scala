@@ -12,7 +12,6 @@ import oxygen.schema.instances.given
 
 /** The typed `tools/list` request — optional pagination `cursor` + `_meta`. */
 final case class ToolsListRequest(
-    version: JsonRpcVersion,
     id: RequestId,
     _meta: API.request.RequestMeta,
     params: ToolsListRequest.Params,
@@ -26,13 +25,13 @@ object ToolsListRequest {
 
   given McpRequestCodec[ToolsListRequest] =
     new McpRequestCodec[ToolsListRequest] {
-      override val method: McpMethod = McpMethod.ToolsList
+      override val method: String = McpMethod.ToolsList.method
       override def decode(raw: RootServerRequest, principal: Option[McpPrincipal]): Either[McpError, ToolsListRequest] =
         for {
           id <- raw.id.toRight { McpError.InvalidRequest("Missing required `id` field") }
           _meta <- raw._meta.toRight { McpError.InvalidRequest("Missing required `_meta` field") }
           params <- raw.params.getOrElse(Json.Obj.empty).fromJsonAST[Params].leftMap(e => McpError.InvalidRequest(s"Unable to parse `params` : ${e.getMessage}"))
-        } yield ToolsListRequest(raw.version, id, _meta, params, principal)
+        } yield ToolsListRequest(id, _meta, params, principal)
     }
 
 }

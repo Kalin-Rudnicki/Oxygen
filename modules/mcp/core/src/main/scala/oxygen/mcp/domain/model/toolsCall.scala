@@ -11,7 +11,6 @@ import oxygen.schema.JsonSchema
 import oxygen.schema.instances.given
 
 final case class ToolsCallRequest(
-    version: JsonRpcVersion,
     id: RequestId,
     _meta: API.request.RequestMeta,
     params: ToolsCallRequest.Params,
@@ -27,7 +26,7 @@ object ToolsCallRequest {
   given McpRequestCodec[ToolsCallRequest] =
     new McpRequestCodec[ToolsCallRequest] {
 
-      override val method: McpMethod = McpMethod.ToolsCall
+      override val method: String = McpMethod.ToolsCall.method
 
       override def decode(raw: RootServerRequest, principal: Option[McpPrincipal]): Either[McpError, ToolsCallRequest] =
         for {
@@ -36,7 +35,6 @@ object ToolsCallRequest {
           params <- raw.params.toRight { McpError.InvalidRequest("Missing required `params` field") }
           params <- params.fromJsonAST[Params].leftMap(e => McpError.InvalidRequest(s"Unable to parse `params` : ${e.getMessage}"))
         } yield ToolsCallRequest(
-          version = raw.version,
           id = id,
           _meta = _meta,
           params = params,

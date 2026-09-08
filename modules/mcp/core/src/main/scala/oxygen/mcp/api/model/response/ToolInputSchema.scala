@@ -11,8 +11,8 @@ import oxygen.schema.compiled.*
   * usable as a [[oxygen.json.Json.Obj]] without unwrapping.
   *
   * [[fromParams]] builds one from a derived tool's parameters (reusing oxygen-schema's compiled-schema
-  * pipeline + [[JsonSchemaEmitter]], the transport-agnostic core of v1's `McpRequestCodec.inputSchema`);
-  * the derivation macro ([[oxygen.mcp.generic.McpDerive]]) emits a call to it.
+  * pipeline + [[JsonSchemaEmitter]]); the derivation macro ([[oxygen.mcp.generic.McpDerive]]) emits a
+  * call to it.
   */
 opaque type ToolInputSchema <: Json.Obj = Json.Obj
 object ToolInputSchema {

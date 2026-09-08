@@ -72,6 +72,17 @@ object McpHttpSpec extends OxygenSpecDefault {
       call <- JsonSchema[CallToolResponse].jsonDecoder.decodeJsonAST(result).leftMap(_.toString)
     } yield call
 
+  /** The JSON-RPC error code from an error-response body (or the reason it wasn't one). */
+  private def errorCode(str: String): Either[String, Int] =
+    for {
+      json <- Json.parse(str).leftMap(_.toString)
+      resp <- JsonSchema[RootServerResponse].jsonDecoder.decodeJsonAST(json).leftMap(_.toString)
+      code <- resp match {
+        case e: ErrorResponse   => Right(e.error.code)
+        case _: SuccessResponse => Left("expected an error response, got a success")
+      }
+    } yield code
+
   override def testSpec: TestSpec =
     suite("McpHttpSpec")(
       test("POST /mcp tools/list returns 200; an unauthenticated caller sees only the non-auth tools") {
@@ -82,15 +93,26 @@ object McpHttpSpec extends OxygenSpecDefault {
           str <- resp.body.asString
         } yield assertTrue(resp.status == Status.Ok, str.contains("\"open\""), !str.contains("\"secure\""))
       },
-      test("POST /mcp tools/call on an auth-required tool with no bearer is a real 401") {
+      test("POST /mcp tools/call on an auth-required tool with no bearer is a real 401 (no error code — core never validates)") {
         val body = s"""{ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "secure", "arguments": {}, "_meta": $meta } }"""
         for {
           srv <- serverZ
           resp <- postTo(mcpEndpoint(srv), None, body)
         } yield assertTrue(
           resp.status == Status.Unauthorized,
-          resp.headers.rawHeader("WWW-Authenticate").exists(_.contains("Bearer")),
+          // No PRM configured + no validation, so the challenge is exactly `Bearer` (no `error=`/`resource_metadata=`).
+          resp.headers.rawHeader("WWW-Authenticate") == Some("Bearer"),
         )
+      },
+      test("POST /mcp tools/call on an auth-required tool with an empty/whitespace bearer is still a 401") {
+        val body = s"""{ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "secure", "arguments": {}, "_meta": $meta } }"""
+        // `postTo` sends `Authorization: Bearer <b>`; "" -> "Bearer ", " " -> "Bearer  ", "\t" -> "Bearer \t".
+        def statusFor(b: String): UIO[Status] = serverZ.flatMap(srv => postTo(mcpEndpoint(srv), Some(b), body)).map(_.status)
+        for {
+          empty <- statusFor("")
+          spaces <- statusFor("   ")
+          tab <- statusFor("\t")
+        } yield assertTrue(empty == Status.Unauthorized, spaces == Status.Unauthorized, tab == Status.Unauthorized)
       },
       test("POST /mcp tools/call on an auth-required tool with a bearer present succeeds (no validation in core)") {
         val body = s"""{ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "secure", "arguments": {}, "_meta": $meta } }"""
@@ -112,6 +134,46 @@ object McpHttpSpec extends OxygenSpecDefault {
           resp <- postTo(mcpEndpoint(srv), None, body)
           str <- resp.body.asString
         } yield assertTrue(resp.status == Status.Ok, str.contains("open"), str.contains("\"result\""))
+      },
+      test("POST /mcp with malformed JSON is a 200 JSON-RPC ParseError (-32700)") {
+        for {
+          srv <- serverZ
+          resp <- postTo(mcpEndpoint(srv), None, "{ not json ")
+          str <- resp.body.asString
+        } yield assertTrue(resp.status == Status.Ok, errorCode(str) == Right(RpcErrorCode.ParseError.code))
+      },
+      test("POST /mcp with a structurally-invalid envelope (no `method`) is a 200 InvalidRequest (-32600)") {
+        val body = s"""{ "jsonrpc": "2.0", "id": 5, "params": { "_meta": $meta } }"""
+        for {
+          srv <- serverZ
+          resp <- postTo(mcpEndpoint(srv), None, body)
+          str <- resp.body.asString
+        } yield assertTrue(resp.status == Status.Ok, errorCode(str) == Right(RpcErrorCode.InvalidRequest.code))
+      },
+      test("POST /mcp with an unknown method is a 200 MethodNotFound (-32601)") {
+        val body = s"""{ "jsonrpc": "2.0", "id": 6, "method": "resources/list", "params": { "_meta": $meta } }"""
+        for {
+          srv <- serverZ
+          resp <- postTo(mcpEndpoint(srv), None, body)
+          str <- resp.body.asString
+        } yield assertTrue(resp.status == Status.Ok, errorCode(str) == Right(RpcErrorCode.MethodNotFound.code))
+      },
+      test("POST /mcp with an unsupported protocol version is a 200 UnsupportedProtocolVersion (-32022)") {
+        val badMeta = """{ "io.modelcontextprotocol/protocolVersion": "1999-01-01", "io.modelcontextprotocol/clientCapabilities": {} }"""
+        val body = s"""{ "jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": { "_meta": $badMeta } }"""
+        for {
+          srv <- serverZ
+          resp <- postTo(mcpEndpoint(srv), None, body)
+          str <- resp.body.asString
+        } yield assertTrue(resp.status == Status.Ok, errorCode(str) == Right(RpcErrorCode.UnsupportedProtocolVersion.code))
+      },
+      test("POST /mcp of a notification (no `id`) is a 202 with no body — never an `id: null` reply") {
+        val body = s"""{ "jsonrpc": "2.0", "method": "tools/list", "params": { "_meta": $meta } }"""
+        for {
+          srv <- serverZ
+          resp <- postTo(mcpEndpoint(srv), None, body)
+          str <- resp.body.asString
+        } yield assertTrue(resp.status == Status.Accepted, str.isEmpty)
       },
     )
 

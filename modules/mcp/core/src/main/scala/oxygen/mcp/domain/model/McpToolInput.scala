@@ -7,9 +7,8 @@ import oxygen.mcp.api.model as API
   *   - `arguments` — the raw tool-call arguments object.
   *   - `meta` — the request `_meta` ([[RequestMeta]]): the negotiated `protocolVersion`, the client's
   *     declared capabilities/features (`meta.clientCapabilities`), `clientInfo`, `progressToken`, …
-  *     Decode it into the domain view with [[ClientInfo.fromMeta]] when a handler wants concrete flags.
-  *   - `principal` — the authenticated caller ([[McpPrincipal]]), if the request was authenticated by
-  *     the HTTP layer. The dispatcher never validates tokens; it only threads this through.
+  *   - `principal` — the authenticated caller ([[McpPrincipal]]), if the request carried a bearer. The
+  *     dispatcher never validates tokens; it only threads this through.
   */
 final case class McpToolInput(
     arguments: API.request.ToolArguments,
