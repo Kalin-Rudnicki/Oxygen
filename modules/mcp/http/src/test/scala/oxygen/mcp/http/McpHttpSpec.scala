@@ -36,9 +36,11 @@ object McpHttpSpec extends OxygenSpecDefault {
       cacheScope = CacheScope.Private,
     )
 
+  // `FilterRequiredAuth`: auth-required tools are hidden from an unauthenticated `tools/list` and gated
+  // on `tools/call` (a missing principal -> Unauthorized -> 401 at the HTTP layer).
   private val serverZ: UIO[McpServer] = {
     val tools = AppliedMcpTools(Growable.many(List(tool("open", requiresAuth = false), tool("secure", requiresAuth = true)).map(_.apply(LiveApi))))
-    ZIO.scoped(McpToolProvider.NoPreFilter.init(tools.arraySeq)).orDie.map(McpServer(_, config))
+    ZIO.scoped(McpToolProvider.FilterRequiredAuth.init(tools.arraySeq)).orDie.map(McpServer.build(config, _))
   }
 
   // A typed bearer decoded through its PlainTextSchema by `McpTokenVerifier.fromPlainText`; only "tok-…" is a token.
@@ -71,13 +73,13 @@ object McpHttpSpec extends OxygenSpecDefault {
 
   override def testSpec: TestSpec =
     suite("McpHttpSpec")(
-      test("POST /mcp tools/list returns 200 with the tools") {
+      test("POST /mcp tools/list returns 200; an unauthenticated caller sees only the non-auth tools") {
         val body = s"""{ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": { "_meta": $meta } }"""
         for {
           srv <- serverZ
           resp <- postTo(mcpEndpoint(srv, McpHttp.Auth.unauthenticated), None, body)
           str <- resp.body.asString
-        } yield assertTrue(resp.status == Status.Ok, str.contains("\"open\""), str.contains("\"secure\""))
+        } yield assertTrue(resp.status == Status.Ok, str.contains("\"open\""), !str.contains("\"secure\""))
       },
       test("POST /mcp tools/call on an auth-required tool with no verifier is a real 401") {
         val body = s"""{ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "secure", "arguments": {}, "_meta": $meta } }"""

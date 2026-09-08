@@ -22,8 +22,7 @@ object McpDeriveSpec extends OxygenSpecDefault {
   }
   private val calcLayer: ULayer[Calculator] = ZLayer.succeed[Calculator](LiveCalc)
 
-  // A trait whose tool has a typed error `E` — with the default `Failure`, `E` is forced into a generic
-  // `McpError.InternalError` (which surfaces at the transport as a protocol error).
+  // A trait whose tool has a typed error `E` — with the default `Failure`, `E` is rendered as an isError result.
   private trait Faily derives DeriveMcp {
     def risky(n: Int): ZIO[Scope, String, Int]
   }
@@ -59,8 +58,7 @@ object McpDeriveSpec extends OxygenSpecDefault {
   private val securedLayer: ULayer[Secured] = ZLayer.succeed[Secured](LiveSecured)
 
   // A consumer's OWN typed caller: any type with a `McpPrincipalDecoder` is injected + auth-requiring,
-  // exactly like `McpPrincipal` — tools take the domain type directly instead of the generic principal.
-  // Here it's decoded straight from the bearer token; an empty token is a decode failure.
+  // exactly like `McpPrincipal` — decoded from the bearer token; an empty token is a decode failure.
   private final case class Caller(name: String)
   private object Caller {
     given McpPrincipalDecoder[Caller] =
@@ -77,9 +75,8 @@ object McpDeriveSpec extends OxygenSpecDefault {
   private val typedLayer: ULayer[Typed] = ZLayer.succeed[Typed](LiveTyped)
 
   // A caller type decoded straight from the raw bearer via its PlainTextSchema. The `McpAuth[...]` wrapper is
-  // the "inject this, decoded from the bearer" marker: the auto `plainText` given supplies
-  // `McpPrincipalDecoder[McpAuth[RawTok]]` from RawTok's PlainTextSchema (a bare `RawTok` param would be a
-  // model-supplied field, not an injected caller).
+  // the "inject this, decoded from the bearer" marker; the auto `plainText` given supplies
+  // `McpPrincipalDecoder[McpAuth[RawTok]]` from RawTok's PlainTextSchema (a bare `RawTok` param would be a field).
   private final case class RawTok(value: String)
   private object RawTok {
     given PlainTextSchema[RawTok] =
@@ -104,12 +101,11 @@ object McpDeriveSpec extends OxygenSpecDefault {
       cacheScope = API.response.CacheScope.Private,
     )
 
-  // Provide the API impl to the derived tools' layer, yielding the api-erased applied tools / a server.
   private def appliedTools[Api](tools: McpTools[Api], impl: ULayer[Api]): UIO[AppliedMcpTools] =
     ZIO.scoped(tools.toLayer.build.map(_.get[AppliedMcpTools])).provideLayer(impl)
 
   private def mkServer(tools: AppliedMcpTools): UIO[McpServer] =
-    ZIO.scoped(McpToolProvider.NoPreFilter.init(tools.arraySeq)).orDie.map(McpServer(_, cfg))
+    ZIO.scoped(McpToolProvider.NoPreFilter.init(tools.arraySeq)).orDie.map(McpServer.build(cfg, _))
 
   private def serverFor[Api](tools: McpTools[Api], impl: ULayer[Api]): UIO[McpServer] =
     appliedTools(tools, impl).flatMap(mkServer)
@@ -129,25 +125,36 @@ object McpDeriveSpec extends OxygenSpecDefault {
   private def principalOf(token: String): McpPrincipal = McpPrincipal.decodeOption(s"Bearer $token").get
   private val alice: McpPrincipal = principalOf("alice")
 
-  private def callAs(srv: McpServer, name: String, args: String, principal: Option[McpPrincipal]): UIO[Either[McpError, Json]] = {
+  /** Dispatch a `tools/call`. `Left` is an escaped auth (special) error; `Right` is the response envelope. */
+  private def callAs(srv: McpServer, name: String, args: String, principal: Option[McpPrincipal]): UIO[Either[McpError.SpecialKind, API.response.RootServerResponse]] = {
     val bodyStr = s"""{ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "$name", "arguments": $args, "_meta": $meta } }"""
     val parsed: Either[McpError, API.request.RootServerRequest] =
       Json.parse(bodyStr).leftMap(e => McpError.ParseError(e.toString)).flatMap(API.request.RootServerRequest.fromJson)
     ZIO.scoped {
       ZIO.fromEither(parsed).orDieWith(e => new RuntimeException(e.toString)).flatMap { req =>
-        srv.dispatch(req, principal).either.map(_.map(_.unwrap))
+        srv.dispatch(req, principal).either
       }
     }
   }
 
-  private def decodeCall(payload: Json): Either[String, API.response.CallToolResponse] =
-    JsonSchema[API.response.CallToolResponse].jsonCodec.decoder.decodeJsonString(payload.showCompact).leftMap(_.toString)
+  private def payload(outcome: Either[McpError.SpecialKind, API.response.RootServerResponse]): Option[Json] =
+    outcome match
+      case Right(success: API.response.SuccessResponse) => Some(success.result.unwrap)
+      case _                                            => None
 
-  // The text content of a (successful-dispatch) tool result, or throws on a protocol error.
+  private def protocolError(outcome: Either[McpError.SpecialKind, API.response.RootServerResponse]): Option[API.response.JsonRpcError] =
+    outcome match
+      case Right(error: API.response.ErrorResponse) => Some(error.error)
+      case _                                        => None
+
+  private def decodeCall(p: Json): Either[String, API.response.CallToolResponse] =
+    JsonSchema[API.response.CallToolResponse].jsonCodec.decoder.decodeJsonString(p.showCompact).leftMap(_.toString)
+
+  /** The text content of a (successful) tool result, or throws on any non-success outcome. */
   private def callText(srv: McpServer, name: String, args: String, principal: Option[McpPrincipal]): UIO[List[String]] =
-    callAs(srv, name, args, principal).map {
-      case Right(payload) => decodeCall(payload).map(_.content.collect { case API.response.ContentBlock.Text(t, _) => t }).getOrElse(Nil)
-      case Left(err)      => throw new AssertionError(s"protocol error: $err")
+    callAs(srv, name, args, principal).map { outcome =>
+      payload(outcome).map(p => decodeCall(p).map(_.content.collect { case API.response.ContentBlock.Text(t, _) => t }).getOrElse(Nil))
+        .getOrElse(throw new AssertionError(s"not a success result: $outcome"))
     }
 
   override def testSpec: TestSpec =
@@ -159,7 +166,6 @@ object McpDeriveSpec extends OxygenSpecDefault {
           val byName = tools.arraySeq.map(t => t.tool.name -> t.tool).toMap
           assertTrue(
             tools.arraySeq.map(_.tool.name).toSet == Set("add", "greet"),
-            // add's input schema declares a + b as required integers
             byName("add").inputSchema.toString.contains("\"a\""),
             byName("add").inputSchema.toString.contains("\"b\""),
             byName("add").inputSchema.toString.contains("integer"),
@@ -173,10 +179,8 @@ object McpDeriveSpec extends OxygenSpecDefault {
         } yield {
           val byName = tools.arraySeq.map(t => t.tool.name -> t.tool).toMap
           assertTrue(
-            // @mcpDoc on the method -> the tool description
             byName("add").description.contains("adds two integers"),
             byName("greet").description.isEmpty,
-            // @mcpDoc on a param -> that property's description in the input schema
             byName("greet").inputSchema.toString.contains("who to greet"),
           )
         }
@@ -187,13 +191,13 @@ object McpDeriveSpec extends OxygenSpecDefault {
           add <- callAs(srv, "add", """{ "a": 2, "b": 3 }""", None)
           greet <- callAs(srv, "greet", """{ "name": "bob" }""", None)
         } yield assertTrue(
-          add.map(decodeCall) == Right(Right(API.response.CallToolResponse(
+          payload(add).map(decodeCall) == Some(Right(API.response.CallToolResponse(
             resultType = API.response.ResultType.Complete,
             content = List(API.response.ContentBlock.Text("5", None)),
             structuredContent = None,
             isError = Some(false),
           ))),
-          greet.map(decodeCall) == Right(Right(API.response.CallToolResponse(
+          payload(greet).map(decodeCall) == Some(Right(API.response.CallToolResponse(
             resultType = API.response.ResultType.Complete,
             content = List(API.response.ContentBlock.Text("hi bob", None)),
             structuredContent = None,
@@ -201,15 +205,12 @@ object McpDeriveSpec extends OxygenSpecDefault {
           ))),
         )
       },
-      test("a bad argument comes back as an InvalidParams protocol error") {
+      test("a bad argument renders an InvalidParams protocol error body") {
         for {
           srv <- calcServer
           bad <- callAs(srv, "add", """{ "a": "not a number", "b": 3 }""", None)
         } yield assertTrue(
-          bad match {
-            case Left(McpError.InvalidParams("a", _)) => true
-            case _                                    => false
-          },
+          protocolError(bad).exists(e => e.code == RpcErrorCode.InvalidParams.code && e.message.contains("input param 'a'")),
         )
       },
       test("a McpPrincipal param makes the tool require auth and is injected from the caller") {
@@ -222,13 +223,12 @@ object McpDeriveSpec extends OxygenSpecDefault {
           assertTrue(
             byName("whoami").authType.requiresAuth,
             !byName("maybeWho").authType.requiresAuth,
-            // the principal is injected, not an input-schema property
             !byName("whoami").tool.inputSchema.toString.contains("principal"),
             who == List("alice"),
           )
         }
       },
-      test("an auth-required derived tool called with no principal is an Unauthorized protocol error") {
+      test("an auth-required derived tool called with no principal is an Unauthorized (special) error") {
         for {
           srv <- securedServer
           out <- callAs(srv, "whoami", "{}", None)
@@ -253,7 +253,6 @@ object McpDeriveSpec extends OxygenSpecDefault {
           assertTrue(
             byName("hello").authType.requiresAuth,
             !byName("maybeHello").authType.requiresAuth,
-            // the typed caller is injected, not an input-schema property; the real arg still is
             !byName("hello").tool.inputSchema.toString.contains("caller"),
             !byName("maybeHello").tool.inputSchema.toString.contains("caller"),
             byName("maybeHello").tool.inputSchema.toString.contains("punct"),
@@ -285,25 +284,20 @@ object McpDeriveSpec extends OxygenSpecDefault {
           ok <- callAs(srv, "risky", """{ "n": 3 }""", None)
           bad <- callAs(srv, "risky", """{ "n": -1 }""", None)
         } yield assertTrue(
-          // success: E is not raised, A is encoded normally
-          ok.map(decodeCall).map(_.map(r => (r.isError, r.content))) ==
-            Right(Right((Some(false), List(API.response.ContentBlock.Text("6", None))))),
-          // typed failure: the default Failure renders E as a successful result with isError = true (SEP-1303) —
-          // the model sees it and can self-correct — rather than forcing a protocol error
-          bad.map(decodeCall).map(_.map(r => (r.isError, r.content))) ==
-            Right(Right((Some(true), List(API.response.ContentBlock.Text("negative!", None))))),
+          payload(ok).map(decodeCall).map(_.map(r => (r.isError, r.content))) ==
+            Some(Right((Some(false), List(API.response.ContentBlock.Text("6", None))))),
+          payload(bad).map(decodeCall).map(_.map(r => (r.isError, r.content))) ==
+            Some(Right((Some(true), List(API.response.ContentBlock.Text("negative!", None))))),
         )
       },
-      test("a custom Failure forces the tool's E into a specific McpError (surfaces as a protocol error)") {
+      test("a custom Failure forces the tool's E into a specific (special) McpError") {
         for {
           srv <- guardedServer
           ok <- callAs(srv, "secret", """{ "n": 3 }""", None)
           bad <- callAs(srv, "secret", """{ "n": -1 }""", None)
         } yield assertTrue(
-          // success: A is encoded normally
-          ok.map(decodeCall).map(_.map(r => (r.isError, r.content))) ==
-            Right(Right((Some(false), List(API.response.ContentBlock.Text("3", None))))),
-          // typed failure: the custom Failure[Denied] -> McpError.Unauthorized, out the error channel
+          payload(ok).map(decodeCall).map(_.map(r => (r.isError, r.content))) ==
+            Some(Right((Some(false), List(API.response.ContentBlock.Text("3", None))))),
           bad == Left(McpError.Unauthorized("no negatives")),
         )
       },

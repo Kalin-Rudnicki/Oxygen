@@ -154,7 +154,7 @@ object McpDerive {
       paramQueue match {
         case head :: tail =>
           '{
-            McpToolResponseSchema.runParam[fun.R, head.param.T, McpToolResult](${ head.inst }, $argsExpr, $inputExpr) { value =>
+            McpParamCodec.runParam[fun.R, head.param.T, McpToolResult](${ head.inst }, $argsExpr, $inputExpr) { value =>
               ${ loopParseAndApplyParams(inputExpr, argsExpr, configExpr)(tail, ('value).toTerm :: parsedRStack, f) }
             }
           }

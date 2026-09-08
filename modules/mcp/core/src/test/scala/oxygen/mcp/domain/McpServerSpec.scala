@@ -37,7 +37,7 @@ object McpServerSpec extends OxygenSpecDefault {
         },
     )
 
-  // A tool whose handler fails its (typed) `McpError` channel — surfaces as a protocol error.
+  // A tool whose handler fails its (typed) `McpError` channel — an auth (special) error escapes as such.
   private val boomTool: McpTool[Weather] =
     McpTool[Weather](
       tool = API.response.Tool(
@@ -66,7 +66,7 @@ object McpServerSpec extends OxygenSpecDefault {
 
   private val serverZ: UIO[McpServer] = {
     val tools = AppliedMcpTools(Growable.many(List(reportTool.apply(LiveWeather), boomTool.apply(LiveWeather))))
-    ZIO.scoped(McpToolProvider.NoPreFilter.init(tools.arraySeq)).orDie.map(McpServer(_, cfg))
+    ZIO.scoped(McpToolProvider.NoPreFilter.init(tools.arraySeq)).orDie.map(McpServer.build(cfg, _))
   }
 
   private def metaJson(version: String): String =
@@ -75,19 +75,31 @@ object McpServerSpec extends OxygenSpecDefault {
   private def body(method: String, params: String): String =
     s"""{ "jsonrpc": "2.0", "id": 1, "method": "$method", "params": $params }"""
 
-  // Decode + dispatch a request body, yielding the result payload (`Right`) or the protocol error (`Left`).
-  private def dispatch(srv: McpServer, method: String, params: String): UIO[Either[McpError, Json]] = {
+  /** Decode + dispatch a request body. `Left` is an escaped auth (special) error; `Right` is the response envelope. */
+  private def dispatch(srv: McpServer, method: String, params: String): UIO[Either[McpError.SpecialKind, API.response.RootServerResponse]] = {
     val parsed: Either[McpError, API.request.RootServerRequest] =
       Json.parse(body(method, params)).leftMap(e => McpError.ParseError(e.toString)).flatMap(API.request.RootServerRequest.fromJson)
     ZIO.scoped {
       ZIO.fromEither(parsed).orDieWith(e => new RuntimeException(e.toString)).flatMap { req =>
-        srv.dispatch(req, None).either.map(_.map(_.unwrap))
+        srv.dispatch(req, None).either
       }
     }
   }
 
-  private def decodeResult[A: JsonSchema](payload: Json): Either[String, A] =
-    JsonSchema[A].jsonCodec.decoder.decodeJsonString(payload.showCompact).leftMap(_.toString)
+  /** The success payload (a `SuccessResponse.result`), if the outcome was a success envelope. */
+  private def payload(outcome: Either[McpError.SpecialKind, API.response.RootServerResponse]): Option[Json] =
+    outcome match
+      case Right(success: API.response.SuccessResponse) => Some(success.result.unwrap)
+      case _                                            => None
+
+  /** The JSON-RPC error, if the outcome was a (protocol) error envelope. */
+  private def protocolError(outcome: Either[McpError.SpecialKind, API.response.RootServerResponse]): Option[API.response.JsonRpcError] =
+    outcome match
+      case Right(error: API.response.ErrorResponse) => Some(error.error)
+      case _                                        => None
+
+  private def decodeResult[A: JsonSchema](p: Json): Either[String, A] =
+    JsonSchema[A].jsonCodec.decoder.decodeJsonString(p.showCompact).leftMap(_.toString)
 
   override def testSpec: TestSpec =
     suite("McpServerSpec")(
@@ -96,7 +108,7 @@ object McpServerSpec extends OxygenSpecDefault {
           srv <- serverZ
           outcome <- dispatch(srv, "server/discover", s"""{ "_meta": ${metaJson("2026-07-28")} }""")
         } yield assertTrue(
-          outcome.map(decodeResult[API.response.ServerDiscoverResponse]) == Right(
+          payload(outcome).map(decodeResult[API.response.ServerDiscoverResponse]) == Some(
             Right(
               API.response.ServerDiscoverResponse(
                 resultType = API.response.ResultType.Complete,
@@ -111,12 +123,12 @@ object McpServerSpec extends OxygenSpecDefault {
           ),
         )
       },
-      test("tools/list returns the registered tool") {
+      test("tools/list returns the registered tools") {
         for {
           srv <- serverZ
           outcome <- dispatch(srv, "tools/list", s"""{ "_meta": ${metaJson("2026-07-28")} }""")
         } yield assertTrue(
-          outcome.map(p => decodeResult[API.response.ListToolsResponse](p).map(_.tools.map(_.name))) == Right(Right(List("get_weather", "boom"))),
+          payload(outcome).map(p => decodeResult[API.response.ListToolsResponse](p).map(_.tools.map(_.name).toList)) == Some(Right(List("get_weather", "boom"))),
         )
       },
       test("tools/call decodes, dispatches through the handler, and renders the result") {
@@ -125,7 +137,7 @@ object McpServerSpec extends OxygenSpecDefault {
           srv <- serverZ
           outcome <- dispatch(srv, "tools/call", params)
         } yield assertTrue(
-          outcome.map(decodeResult[API.response.CallToolResponse]) == Right(
+          payload(outcome).map(decodeResult[API.response.CallToolResponse]) == Some(
             Right(API.response.CallToolResponse(
               resultType = API.response.ResultType.Complete,
               content = List(API.response.ContentBlock.Text("weather: Boston", None)),
@@ -135,30 +147,27 @@ object McpServerSpec extends OxygenSpecDefault {
           ),
         )
       },
-      test("tools/call whose handler fails its McpError channel surfaces as a protocol error") {
+      test("tools/call whose handler fails a special (auth) error escapes as that error") {
         val params = s"""{ "name": "boom", "arguments": {}, "_meta": ${metaJson("2026-07-28")} }"""
         for {
           srv <- serverZ
           outcome <- dispatch(srv, "tools/call", params)
         } yield assertTrue(outcome == Left(McpError.Forbidden(List("admin"))))
       },
-      test("tools/call for an unknown tool is an InvalidTool protocol error") {
+      test("tools/call for an unknown tool renders an InvalidTool protocol error body") {
         val params = s"""{ "name": "does_not_exist", "arguments": {}, "_meta": ${metaJson("2026-07-28")} }"""
         for {
           srv <- serverZ
           outcome <- dispatch(srv, "tools/call", params)
-        } yield assertTrue(outcome == Left(McpError.InvalidTool("does_not_exist")))
+        } yield assertTrue(
+          protocolError(outcome).exists(e => e.code == RpcErrorCode.InvalidParams.code && e.message.contains("invalid tool 'does_not_exist'")),
+        )
       },
-      test("an unsupported protocol version is rejected") {
+      test("an unsupported protocol version renders an error body") {
         for {
           srv <- serverZ
           outcome <- dispatch(srv, "tools/list", s"""{ "_meta": ${metaJson("1999-01-01")} }""")
-        } yield assertTrue(
-          outcome match {
-            case Left(_: McpError.UnsupportedProtocolVersion) => true
-            case _                                            => false
-          },
-        )
+        } yield assertTrue(protocolError(outcome).exists(_.code == RpcErrorCode.UnsupportedProtocolVersion.code))
       },
       test("a JSON-RPC error renders with the request id and error code") {
         val id = API.RequestId.wrap(Json.number(1))

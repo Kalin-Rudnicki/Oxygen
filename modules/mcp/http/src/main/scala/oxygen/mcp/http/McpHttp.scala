@@ -94,7 +94,9 @@ final case class McpHttp(
         case Left(err)   => (RequestId.unknown, McpError.ParseError(err.getMessage).asLeft)
         case Right(json) => (json.bestEffortId, API.request.RootServerRequest.fromJson(json))
 
-    val effect: ZIO[Scope, McpError, API.response.ServerResult] =
+    // `server.dispatch` already renders protocol errors into the envelope; only decode / auth (SpecialKind)
+    // errors escape here — a decode failure renders as a JSON-RPC error body, an auth failure as 401/403.
+    val effect: ZIO[Scope, McpError, API.response.RootServerResponse] =
       for {
         req <- ZIO.fromEither { decoded }
         principal <- resolvePrincipal(bearerToken(rawAuthHeader))
@@ -107,7 +109,7 @@ final case class McpHttp(
           case Some(err) => ZIO.succeed { renderMcpError(reqId, err) }
           case None      => ZIO.succeed { renderMcpError(reqId, McpError.InternalError(Some(cause.prettyPrint))) }
         },
-      resp => ZIO.succeed { jsonResponse(McpCodec.encodeResponse(McpCodec.renderResponse(reqId, resp))) },
+      resp => ZIO.succeed { jsonResponse(McpCodec.encodeResponse(resp)) },
     )
   }
 

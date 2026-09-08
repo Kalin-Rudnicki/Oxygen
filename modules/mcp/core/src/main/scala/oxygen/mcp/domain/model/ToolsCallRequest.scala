@@ -58,3 +58,13 @@ object ToolsCallRequest {
     }
 
 }
+
+/** The typed `tools/call` result — the correlated request `id` + the call payload. */
+final case class ToolsCallResult(
+    id: RequestId,
+    response: API.response.CallToolResponse,
+)
+object ToolsCallResult {
+  given McpResponseCodec[ToolsCallResult] =
+    McpResponseCodec.forResult[ToolsCallResult, API.response.CallToolResponse](_.id, _.response)(ToolsCallResult(_, _))
+}

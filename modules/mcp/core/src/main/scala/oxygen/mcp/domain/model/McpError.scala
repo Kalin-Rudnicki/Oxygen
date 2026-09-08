@@ -106,11 +106,6 @@ object McpError {
     override val code: RpcErrorCode = RpcErrorCode.InvalidRequest
     override val data: Option[Json] = None
   }
-  object Unauthorized {
-
-    // FIX-PRE-MERGE (KR) : define constant helpers here
-
-  }
 
   /** Authenticated but missing required scope(s) — the HTTP layer answers `403` (`insufficient_scope`). */
   final case class Forbidden(missingScopes: List[String]) extends ForbiddenKind {

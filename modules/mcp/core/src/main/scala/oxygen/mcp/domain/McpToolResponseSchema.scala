@@ -1,8 +1,6 @@
 package oxygen.mcp.domain
 
-import oxygen.json.Json
 import oxygen.mcp.domain.model.*
-import oxygen.mcp.typeclass.McpParamCodec
 import oxygen.schema.{JsonSchema, PlainTextSchema}
 import zio.*
 
@@ -149,18 +147,6 @@ object McpToolResponseSchema {
         },
       a => split(success.encode(config, a)),
     )
-
-  // FIX-PRE-MERGE (KR) : move
-  def runParam[R, A, B](
-      codec: McpParamCodec[A],
-      args: Json,
-      input: McpToolInput,
-  )(
-      use: A => ZIO[R, McpError, B],
-  ): ZIO[R, McpError, B] =
-    codec.decode(args, input) match
-      case Right(value) => use(value)
-      case Left(error)  => ZIO.fail { error }
 
   private def defectError(cause: Cause[Any]): McpError =
     McpError.InternalError(Some(cause.failureOrCause.fold(_.toString, _.prettyPrint)))

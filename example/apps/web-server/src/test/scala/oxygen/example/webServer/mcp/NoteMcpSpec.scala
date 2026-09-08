@@ -49,32 +49,37 @@ object NoteMcpSpec extends OxygenSpecDefault {
       .scoped {
         McpTools.empty.add[NoteApi].toLayer.build
           .flatMap(env => McpToolProvider.NoPreFilter.init(env.get[AppliedMcpTools].arraySeq))
-          .map(McpServer(_, config))
+          .map(McpServer.build(config, _))
       }
       .provideLayer(NoteApiImpl.layer)
       .orDie
 
-  private def dispatch(server: McpServer, method: String, params: String): UIO[Either[McpError, Json]] = {
+  /** Dispatch a request body. `Left` is an escaped auth (special) error; `Right` is the response envelope. */
+  private def dispatch(server: McpServer, method: String, params: String): UIO[Either[McpError.SpecialKind, RootServerResponse]] = {
     val bodyStr = s"""{ "jsonrpc": "2.0", "id": 1, "method": "$method", "params": $params }"""
     val parsed: Either[McpError, RootServerRequest] =
       Json.parse(bodyStr).leftMap(e => McpError.ParseError(e.toString)).flatMap(RootServerRequest.fromJson)
     ZIO.scoped {
       ZIO.fromEither(parsed).orDieWith(e => new RuntimeException(e.toString)).flatMap { req =>
-        server.dispatch(req, None).either.map(_.map(_.unwrap))
+        server.dispatch(req, None).either
       }
     }
   }
 
+  /** The success payload, or throw on any non-success outcome. */
+  private def payload(outcome: Either[McpError.SpecialKind, RootServerResponse]): Json =
+    outcome match
+      case Right(success: SuccessResponse) => success.result.unwrap
+      case other                           => throw new AssertionError(s"not a success result: $other")
+
   private def listTools(server: McpServer): UIO[List[Tool]] =
-    dispatch(server, "tools/list", s"""{ "_meta": $meta }""").map {
-      case Right(payload) => JsonSchema[ListToolsResponse].jsonCodec.decoder.decodeJsonString(payload.showCompact).map(_.tools.toList).getOrElse(Nil)
-      case Left(err)      => throw new AssertionError(s"tools/list protocol error: $err")
+    dispatch(server, "tools/list", s"""{ "_meta": $meta }""").map { outcome =>
+      JsonSchema[ListToolsResponse].jsonCodec.decoder.decodeJsonString(payload(outcome).showCompact).map(_.tools.toList).getOrElse(Nil)
     }
 
   private def callResult(server: McpServer, name: String, args: String): UIO[CallToolResponse] =
-    dispatch(server, "tools/call", s"""{ "name": "$name", "arguments": $args, "_meta": $meta }""").map {
-      case Right(payload) => JsonSchema[CallToolResponse].jsonCodec.decoder.decodeJsonString(payload.showCompact).getOrElse(throw new AssertionError("could not decode CallToolResponse"))
-      case Left(err)      => throw new AssertionError(s"tools/call protocol error: $err")
+    dispatch(server, "tools/call", s"""{ "name": "$name", "arguments": $args, "_meta": $meta }""").map { outcome =>
+      JsonSchema[CallToolResponse].jsonCodec.decoder.decodeJsonString(payload(outcome).showCompact).getOrElse(throw new AssertionError("could not decode CallToolResponse"))
     }
 
   private def strField(json: Json, name: String): Option[String] =
@@ -107,14 +112,14 @@ object NoteMcpSpec extends OxygenSpecDefault {
           strField(gotNote, "body").contains("World"),
         )
       },
-      test("get on a missing id is forced into a protocol McpError via the custom Failure") {
+      test("get on a missing id renders a protocol McpError body via the custom Failure") {
         for {
           srv <- newServer
           got <- dispatch(srv, "tools/call", s"""{ "name": "get", "arguments": { "id": "nope" }, "_meta": $meta }""")
         } yield assertTrue(
           got match {
-            case Left(McpError.InvalidParams("id", detail)) => detail.contains("nope")
-            case _                                          => false
+            case Right(error: ErrorResponse) => error.error.code == RpcErrorCode.InvalidParams.code && error.error.message.contains("nope")
+            case _                           => false
           },
         )
       },

@@ -5,6 +5,7 @@ import oxygen.mcp.api.model.response.ToolInputSchema
 import oxygen.mcp.api.model as API
 import oxygen.mcp.domain.model.*
 import oxygen.predef.core.*
+import zio.*
 
 /**
   * The full (named / positional) codec for a single parameter of a derived MCP tool — the
@@ -111,6 +112,12 @@ object McpParamCodec extends McpParamCodecLowPriority.LowPriority1 {
   extension (self: Json.Obj)
     private def findField(fieldName: String): Option[Json] =
       self.value.collectFirst { case (`fieldName`, fieldValue) => fieldValue }
+
+  /** Decode a param via its codec and continue with the value, or fail with the decode error. Emitted by [[oxygen.mcp.generic.McpDerive]]. */
+  def runParam[R, A, B](codec: McpParamCodec[A], args: Json, input: McpToolInput)(use: A => ZIO[R, McpError, B]): ZIO[R, McpError, B] =
+    codec.decode(args, input) match
+      case Right(value) => use(value)
+      case Left(error)  => ZIO.fail { error }
 
 }
 
