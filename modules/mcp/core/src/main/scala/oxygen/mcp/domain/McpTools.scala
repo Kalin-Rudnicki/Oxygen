@@ -24,8 +24,12 @@ final class McpTools[Apis] private[domain] (private val tools: Growable[McpTools
   def ++[Apis2](that: McpTools[Apis2]): McpTools[Apis & Apis2] = McpTools(this.tools ++ that.tools)
 
   /** Provide the `Apis` implementations to bind every registered tool, yielding [[AppliedMcpTools]]. */
+  def make: URIO[Apis, AppliedMcpTools] =
+    ZIO.environment[Apis].map(env => AppliedMcpTools(this.tools.map(_(env))))
+
+  /** Provide the `Apis` implementations to bind every registered tool, yielding [[AppliedMcpTools]]. */
   def toLayer: URLayer[Apis, AppliedMcpTools] =
-    ZLayer.fromZIO { ZIO.environment[Apis].map(env => AppliedMcpTools(this.tools.map(_(env)))) }
+    ZLayer.fromZIO { make }
 
 }
 object McpTools {

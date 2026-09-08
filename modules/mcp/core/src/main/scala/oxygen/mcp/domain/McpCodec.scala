@@ -6,55 +6,25 @@ import oxygen.mcp.domain.model.*
 import oxygen.schema.JsonSchema
 
 /**
-  * The wire boundary between raw JSON-RPC text and the typed [[ServerRequest]] / [[ServerResponse]]
-  * models — the `mcp-2026-07-28` counterpart of v1's `McpRequestCodec` / `McpResponseCodec`, but
-  * pure and transport-neutral (it takes/returns strings + [[oxygen.json.Json]], no HTTP).
+  * The wire boundary between a dispatch outcome and the JSON-RPC `2.0` response envelope
+  * ([[API.response.RootServerResponse]]) — pure and transport-neutral (no HTTP).
   */
 object McpCodec {
 
-  private val knownMethods: Set[String] = Set("server/discover", "tools/list", "tools/call")
+  /** Render a dispatch outcome into the JSON-RPC `2.0` response envelope for request `id`. */
+  def renderResponse(id: API.RequestId, outcome: Either[McpError, API.response.ServerResult]): API.response.RootServerResponse =
+    outcome match
+      case Right(sr) => renderResponse(id, sr)
+      case Left(e)   => renderResponse(id, e)
 
-  /**
-    * Decode a request body into a [[ServerRequest]], classifying failures the way v1 did:
-    *   - unparseable JSON            -> [[McpError.ParseError]]
-    *   - a recognizable-but-unknown `method` -> [[McpError.MethodNotFound]]
-    *   - otherwise a bad shape       -> [[McpError.InvalidRequest]]
-    */
-  def decodeRequest(body: String): Either[McpError, API.request.ServerRequest] =
-    JsonSchema[API.request.ServerRequest].jsonCodec.decoder.decodeJsonString(body) match {
-      case Right(req) => Right(req)
-      case Left(err)  =>
-        Json.parse(body) match {
-          case Left(parseErr) => Left(McpError.ParseError(parseErr.getMessage))
-          case Right(json)    =>
-            methodOf(json) match {
-              case Some(method) if !knownMethods.contains(method) => Left(McpError.MethodNotFound(method))
-              case _                                              => Left(McpError.InvalidRequest(err.toString))
-            }
-        }
-    }
+  def renderResponse(id: API.RequestId, sr: API.response.ServerResult): API.response.SuccessResponse =
+    API.response.SuccessResponse(API.JsonRpcVersion.V2, id, sr)
 
-  /** Render a dispatch outcome into a full JSON-RPC `2.0` response object for request `id`. */
-  def renderResponse(id: API.RequestId, outcome: Either[McpError, API.response.ServerResponse]): Json =
-    outcome match {
-      case Right(sr)   => encode(API.response.SuccessResponse(API.JsonRpcVersion.V2, id, sr))
-      case Left(error) => encode(error.toResponse(id))
-    }
+  def renderResponse(id: API.RequestId, e: McpError): API.response.ErrorResponse =
+    API.response.ErrorResponse(API.JsonRpcVersion.V2, id, API.response.JsonRpcError(e.code.code, e.message, e.data))
 
-  /** Best-effort `id` recovery from a raw body — used to echo the id on a pre-dispatch decode failure. */
-  def recoverId(body: String): API.RequestId =
-    API.RequestId.wrap(Json.parse(body).toOption.flatMap(field(_, "id")).getOrElse(Json.Null))
-
-  private def field(json: Json, name: String): Option[Json] =
-    json match {
-      case Json.Obj(fields) => fields.collectFirst { case (`name`, v) => v }
-      case _                => None
-    }
-
-  private def methodOf(json: Json): Option[String] =
-    field(json, "method").collect { case Json.Str(s) => s }
-
-  private def encode[A](a: A)(using schema: JsonSchema[A]): Json =
-    schema.jsonEncoder.encodeJsonAST(a)
+  /** Encode a response envelope to its JSON AST. */
+  def encodeResponse(response: API.response.RootServerResponse): Json =
+    JsonSchema[API.response.RootServerResponse].jsonEncoder.encodeJsonAST(response)
 
 }

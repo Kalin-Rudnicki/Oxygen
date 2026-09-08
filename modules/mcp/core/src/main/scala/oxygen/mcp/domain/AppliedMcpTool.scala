@@ -7,6 +7,6 @@ import zio.*
 /** An [[McpTool]] with its API impl already applied — what the server actually hosts. */
 final case class AppliedMcpTool(
     tool: API.response.Tool,
-    requiresAuth: Boolean,
+    authType: ToolAuthType,
     handle: McpToolInput => ZIO[Scope, McpError, McpToolResult],
 )
