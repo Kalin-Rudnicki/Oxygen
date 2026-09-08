@@ -14,7 +14,7 @@ import zio.*
   * all (`McpHttp.Auth` with `verifier = None`) is the zero-config default — an unauthenticated server,
   * no `401`, no scope checks.
   */
-trait McpTokenVerifier { // FIX-PRE-MERGE (KR) : remove
+trait McpTokenVerifier {
 
   /**
     * Validate the raw bearer (already stripped of the `Bearer ` prefix upstream, guaranteed non-empty).
