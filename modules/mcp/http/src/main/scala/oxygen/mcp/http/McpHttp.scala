@@ -16,18 +16,18 @@ import zio.http.{Body, Header, MediaType, Method, Response, Status}
   * [[AppliedEndpoint]]s alongside any other oxygen-http endpoints:
   *
   *   - `POST /mcp` — the JSON-RPC endpoint (single JSON response per call; no SSE). Decodes the raw
-  *     [[API.request.RootServerRequest]] envelope, resolves the caller (via [[McpTokenVerifier]]),
-  *     dispatches, and renders. A protocol error is HTTP `200` with a JSON-RPC error body; auth failures
-  *     are a real HTTP `401`/`403` with a `WWW-Authenticate` challenge.
+  *     [[API.request.RootServerRequest]] envelope, threads the bearer through as the [[McpPrincipal]],
+  *     dispatches, and renders. A protocol error is HTTP `200` with a JSON-RPC error body; an auth error
+  *     is a real HTTP `401`/`403` with a `WWW-Authenticate` challenge.
   *   - `GET /.well-known/oauth-protected-resource` (+ the path-suffixed variant) — RFC 9728 PRM, only
   *     when a [[ProtectedResourceMetadata]] is configured.
   *
-  * Per-tool auth enforcement (a tool that requires auth called without a resolved principal) lives in the
-  * [[McpToolProvider]] and surfaces as an [[McpError.Unauthorized]] → `401` here.
+  * **The transport does no token validation** — the bearer is passed straight through as the principal.
+  * All auth (whether a token must be present, tool visibility, and any real validation) lives in the
+  * [[McpToolProvider]]: the built-ins gate on presence, and a consumer supplies a custom provider for more.
   */
 final case class McpHttp(
     server: McpServer,
-    auth: McpHttp.Auth,
     config: McpHttp.Config,
 ) {
 
@@ -37,7 +37,7 @@ final case class McpHttp(
   /** The MCP HTTP surface as oxygen-http endpoints, ready to mount on a server. */
   def endpoints: Growable[AppliedEndpoint] =
     Growable.single(mcpEndpoint) ++
-      Growable.many(auth.protectedResourceMetadata.toList.flatMap(prmEndpoints))
+      Growable.many(config.protectedResourceMetadata.toList.flatMap(prmEndpoints))
 
   private def mcpEndpoint: AppliedEndpoint =
     HttpRoute(
@@ -68,17 +68,6 @@ final case class McpHttp(
     )
   }
 
-  /**
-    * Extract the raw bearer token from an `Authorization` header value: strip the `Bearer ` scheme
-    * (case-insensitive) if present, trim, and drop an empty result — so a [[McpTokenVerifier]] always
-    * receives the stripped, non-empty token its contract promises (a blank/`"Bearer "` header → `None`).
-    */
-  private def bearerToken(header: Option[String]): Option[String] =
-    header.map(_.trim).flatMap { raw =>
-      val token = if raw.regionMatches(true, 0, "Bearer ", 0, 7) then raw.substring(7).trim else raw
-      Option.when(token.nonEmpty)(token)
-    }
-
   extension (self: Json)
     private def bestEffortId: RequestId =
       RequestId.wrap {
@@ -94,14 +83,13 @@ final case class McpHttp(
         case Left(err)   => (RequestId.unknown, McpError.ParseError(err.getMessage).asLeft)
         case Right(json) => (json.bestEffortId, API.request.RootServerRequest.fromJson(json))
 
-    // `server.dispatch` already renders protocol errors into the envelope; only decode / auth (SpecialKind)
-    // errors escape here — a decode failure renders as a JSON-RPC error body, an auth failure as 401/403.
+    // The bearer, if present, IS the principal — no validation here (that is the provider's job).
+    val principal: Option[McpPrincipal] = rawAuthHeader.flatMap(McpPrincipal.decodeOption)
+
+    // `server.dispatch` already renders protocol errors into the envelope; only a decode error or an auth
+    // (SpecialKind) error escapes — a decode failure renders as a JSON-RPC error body, auth as 401/403.
     val effect: ZIO[Scope, McpError, API.response.RootServerResponse] =
-      for {
-        req <- ZIO.fromEither { decoded }
-        principal <- resolvePrincipal(bearerToken(rawAuthHeader))
-        resp <- server.dispatch(req, principal)
-      } yield resp
+      ZIO.fromEither { decoded }.flatMap { req => server.dispatch(req, principal) }
 
     effect.foldCauseZIO(
       cause =>
@@ -113,22 +101,12 @@ final case class McpHttp(
     )
   }
 
-  /**
-    * Resolve the caller from a presented bearer: validate it through the configured [[McpTokenVerifier]]
-    * (a failure is an [[McpError.Unauthorized]] → `401`). No bearer, or no verifier configured, → no
-    * principal (`None`); the [[McpToolProvider]] then decides whether the target tool tolerates that.
-    */
-  private def resolvePrincipal(bearer: Option[String]): ZIO[Scope, McpError, Option[McpPrincipal]] =
-    (bearer, auth.verifier) match
-      case (Some(raw), Some(verifier)) => verifier.verify(raw).mapBoth(McpError.Unauthorized(_), _.some)
-      case _                           => ZIO.none
-
   private def jsonResponse(json: Json): Response =
     Response(status = Status.Ok, body = Body.fromCharSequence(json.showCompact))
       .addHeader(Header.ContentType(MediaType.application.json))
 
   private def bearerChallenge(error: String): String =
-    if auth.protectedResourceMetadata.isDefined then s"""Bearer resource_metadata="$resourceMetadataUrl", error="$error""""
+    if config.protectedResourceMetadata.isDefined then s"""Bearer resource_metadata="$resourceMetadataUrl", error="$error""""
     else s"""Bearer error="$error""""
 
   private def renderMcpError(id: RequestId, err: McpError): Response =
@@ -148,43 +126,24 @@ final case class McpHttp(
 }
 object McpHttp {
 
-  final case class Config(mcpPath: List[String], resourceMetadataPath: List[String])
-  object Config {
-    val default: Config = Config(List("mcp"), List(".well-known", "oauth-protected-resource"))
-  }
-
   /**
-    * The server's authentication wiring: the token [[McpTokenVerifier]] (absent = unauthenticated), the
-    * per-tool [[ScopePolicy]], and the optional RFC 9728 [[ProtectedResourceMetadata]] published for
-    * client discovery.
+    * HTTP surface configuration: the `POST /mcp` path, the RFC 9728 metadata path, and the optional
+    * [[ProtectedResourceMetadata]] to publish there (OAuth discovery only — not enforcement).
     */
-  final case class Auth(
-      verifier: Option[McpTokenVerifier],
-      scopePolicy: ScopePolicy,
+  final case class Config(
+      mcpPath: List[String],
+      resourceMetadataPath: List[String],
       protectedResourceMetadata: Option[ProtectedResourceMetadata],
   )
-  object Auth {
-
-    /** The zero-config default: no verifier, no scopes, no PRM — an unauthenticated server. */
-    val unauthenticated: Auth = Auth(None, ScopePolicy.none, None)
-
-    def apply(verifier: McpTokenVerifier, scopePolicy: ScopePolicy, prm: ProtectedResourceMetadata): Auth =
-      Auth(verifier.some, scopePolicy, prm.some)
-
-    /** A bearer-authenticated server (no scope policy) publishing the given PRM. */
-    def bearer(verifier: McpTokenVerifier, prm: ProtectedResourceMetadata): Auth =
-      Auth(verifier.some, ScopePolicy.none, prm.some)
-
+  object Config {
+    val default: Config = Config(List("mcp"), List(".well-known", "oauth-protected-resource"), None)
+    def apply(prm: ProtectedResourceMetadata): Config = default.copy(protectedResourceMetadata = prm.some)
   }
 
-  /** An unauthenticated MCP server's endpoints on the default paths. */
   def endpoints(server: McpServer): Growable[AppliedEndpoint] =
-    McpHttp(server, Auth.unauthenticated, Config.default).endpoints
+    McpHttp(server, Config.default).endpoints
 
-  def endpoints(server: McpServer, auth: Auth): Growable[AppliedEndpoint] =
-    McpHttp(server, auth, Config.default).endpoints
-
-  def endpoints(server: McpServer, auth: Auth, config: Config): Growable[AppliedEndpoint] =
-    McpHttp(server, auth, config).endpoints
+  def endpoints(server: McpServer, config: Config): Growable[AppliedEndpoint] =
+    McpHttp(server, config).endpoints
 
 }
