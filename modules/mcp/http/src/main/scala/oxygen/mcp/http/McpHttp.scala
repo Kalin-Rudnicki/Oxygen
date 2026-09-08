@@ -3,7 +3,7 @@ package oxygen.mcp.http
 import oxygen.http.server.*
 import oxygen.json.Json
 import oxygen.mcp.api.model.RequestId
-import oxygen.mcp.api.model.request.ServerRequest
+import oxygen.mcp.api.model as API
 import oxygen.mcp.domain.*
 import oxygen.mcp.domain.model.*
 import oxygen.predef.core.*
@@ -12,20 +12,18 @@ import zio.http.{Body, Header, MediaType, Method, Response, Status}
 
 /**
   * The Streamable-HTTP transport for an MCP [[McpServer]] (MCP `2026-07-28`), built as hand-rolled
-  * **oxygen-http** endpoints (routes in the endpoint tree) via [[HttpRoute]] — NOT a standalone
-  * zio-http `Routes` and NOT an [[oxygen.http.server.EndpointMiddleware]]. Mount the returned
+  * **oxygen-http** endpoints (routes in the endpoint tree) via [[HttpRoute]]. Mount the returned
   * [[AppliedEndpoint]]s alongside any other oxygen-http endpoints:
   *
-  *   - `POST /mcp` — the JSON-RPC endpoint (single JSON response per call; no SSE). Decodes with
-  *     [[McpCodec]], runs the OAuth gate ([[McpHttp.Auth]]), dispatches, renders. A protocol error is
-  *     HTTP `200` with a JSON-RPC error body; auth failures are a real HTTP `401`/`403` with a
-  *     `WWW-Authenticate` challenge (clients require a real 401 — never a 200, never a 404 on a
-  *     discovery path).
+  *   - `POST /mcp` — the JSON-RPC endpoint (single JSON response per call; no SSE). Decodes the raw
+  *     [[API.request.RootServerRequest]] envelope, resolves the caller (via [[McpTokenVerifier]]),
+  *     dispatches, and renders. A protocol error is HTTP `200` with a JSON-RPC error body; auth failures
+  *     are a real HTTP `401`/`403` with a `WWW-Authenticate` challenge.
   *   - `GET /.well-known/oauth-protected-resource` (+ the path-suffixed variant) — RFC 9728 PRM, only
   *     when a [[ProtectedResourceMetadata]] is configured.
   *
-  * A tool that `requiresAuth` while no [[McpTokenVerifier]] is configured answers `401` per request
-  * (rather than failing at construction) — surfacing the misconfiguration without a hard crash.
+  * Per-tool auth enforcement (a tool that requires auth called without a resolved principal) lives in the
+  * [[McpToolProvider]] and surfaces as an [[McpError.Unauthorized]] → `401` here.
   */
 final case class McpHttp(
     server: McpServer,
@@ -50,7 +48,7 @@ final case class McpHttp(
       doc = "MCP Streamable-HTTP JSON-RPC endpoint.".some,
     ) { input =>
       input.request.body.asString.orDie.flatMap { body =>
-        handleRpc(body, bearerToken(input.request.headers.rawHeader("Authorization")))
+        handleRpc(body, input.request.headers.rawHeader("Authorization"))
       }
     }
 
@@ -73,8 +71,7 @@ final case class McpHttp(
   /**
     * Extract the raw bearer token from an `Authorization` header value: strip the `Bearer ` scheme
     * (case-insensitive) if present, trim, and drop an empty result — so a [[McpTokenVerifier]] always
-    * receives the stripped, non-empty token its contract promises (and a blank/`"Bearer "` header maps
-    * to `None`, i.e. a missing token).
+    * receives the stripped, non-empty token its contract promises (a blank/`"Bearer "` header → `None`).
     */
   private def bearerToken(header: Option[String]): Option[String] =
     header.map(_.trim).flatMap { raw =>
@@ -82,51 +79,47 @@ final case class McpHttp(
       Option.when(token.nonEmpty)(token)
     }
 
-  // ---- request handling ----
+  extension (self: Json)
+    private def bestEffortId: RequestId =
+      RequestId.wrap {
+        (for {
+          obj <- self match { case obj: Json.Obj => obj.some; case _ => None }
+          id <- obj.value.collectFirst { case ("id", id) => id }
+        } yield id).getOrElse(Json.Null)
+      }
 
-  private def handleRpc(bodyStr: String, bearer: Option[String]): URIO[Scope, Response] =
-    McpCodec.decodeRequest(bodyStr) match {
-      case Left(err) =>
-        ZIO.succeed(jsonResponse(McpCodec.renderResponse(McpCodec.recoverId(bodyStr), Left(err))))
-      case Right(req) =>
-        authGate(req, bearer).flatMap {
-          case Left(err)        => ZIO.succeed(renderOutcome(req.id, err))
-          case Right(principal) => server.dispatch(req, principal).map(outcome => jsonResponse(McpCodec.renderResponse(req.id, outcome)))
-        }
-    }
+  private def handleRpc(bodyStr: String, rawAuthHeader: Option[String]): URIO[Scope, Response] = {
+    val (reqId, decoded): (RequestId, Either[McpError, API.request.RootServerRequest]) =
+      Json.parse(bodyStr) match
+        case Left(err)   => (RequestId.unknown, McpError.ParseError(err.getMessage).asLeft)
+        case Right(json) => (json.bestEffortId, API.request.RootServerRequest.fromJson(json))
 
-  /** Resolve the caller: authed tools require a valid, sufficiently-scoped token; others pass through with no principal. */
-  private def authGate(req: ServerRequest, bearer: Option[String]): URIO[Scope, Either[McpError, Option[McpPrincipal]]] =
-    req match {
-      case tc: ServerRequest.ToolsCall =>
-        server.tool(tc.params.name) match {
-          case Some(tool) if tool.requiresAuth =>
-            auth.verifier match {
-              case None =>
-                ZIO.succeed(Left(McpError.Unauthorized("authentication is not configured")))
-              case Some(verifier) =>
-                bearer match {
-                  case None =>
-                    ZIO.succeed(Left(McpError.Unauthorized("missing bearer token")))
-                  case Some(raw) =>
-                    verifier.verify(raw).either.map {
-                      case Left(failure) =>
-                        Left(McpError.Unauthorized(failure))
-                      case Right(principal) =>
-                        val missing = (auth.scopePolicy.requiredScopes(tc.params.name) -- principal.scopes).toList.sorted
-                        if missing.isEmpty then Right(Some(principal))
-                        else Left(McpError.Forbidden(missing))
-                    }
-                }
-            }
-          case _ =>
-            ZIO.succeed(Right(None))
-        }
-      case _ =>
-        ZIO.succeed(Right(None))
-    }
+    val effect: ZIO[Scope, McpError, API.response.ServerResult] =
+      for {
+        req <- ZIO.fromEither { decoded }
+        principal <- resolvePrincipal(bearerToken(rawAuthHeader))
+        resp <- server.dispatch(req, principal)
+      } yield resp
 
-  // ---- HTTP rendering ----
+    effect.foldCauseZIO(
+      cause =>
+        cause.failureOption match {
+          case Some(err) => ZIO.succeed { renderMcpError(reqId, err) }
+          case None      => ZIO.succeed { renderMcpError(reqId, McpError.InternalError(Some(cause.prettyPrint))) }
+        },
+      resp => ZIO.succeed { jsonResponse(McpCodec.encodeResponse(McpCodec.renderResponse(reqId, resp))) },
+    )
+  }
+
+  /**
+    * Resolve the caller from a presented bearer: validate it through the configured [[McpTokenVerifier]]
+    * (a failure is an [[McpError.Unauthorized]] → `401`). No bearer, or no verifier configured, → no
+    * principal (`None`); the [[McpToolProvider]] then decides whether the target tool tolerates that.
+    */
+  private def resolvePrincipal(bearer: Option[String]): ZIO[Scope, McpError, Option[McpPrincipal]] =
+    (bearer, auth.verifier) match
+      case (Some(raw), Some(verifier)) => verifier.verify(raw).mapBoth(McpError.Unauthorized(_), _.some)
+      case _                           => ZIO.none
 
   private def jsonResponse(json: Json): Response =
     Response(status = Status.Ok, body = Body.fromCharSequence(json.showCompact))
@@ -136,10 +129,10 @@ final case class McpHttp(
     if auth.protectedResourceMetadata.isDefined then s"""Bearer resource_metadata="$resourceMetadataUrl", error="$error""""
     else s"""Bearer error="$error""""
 
-  private def renderOutcome(id: RequestId, err: McpError): Response =
+  private def renderMcpError(id: RequestId, err: McpError): Response =
     err.kind match {
       case McpError.Kind.Protocol =>
-        jsonResponse(McpCodec.renderResponse(id, Left(err)))
+        jsonResponse(McpCodec.encodeResponse(McpCodec.renderResponse(id, err)))
       case McpError.Kind.Unauthorized =>
         Response(status = Status.Unauthorized, body = Body.fromCharSequence(err.message))
           .addHeader(Header.ContentType(MediaType.text.plain))
@@ -147,13 +140,22 @@ final case class McpHttp(
       case McpError.Kind.Forbidden =>
         Response(status = Status.Forbidden, body = Body.fromCharSequence(err.message))
           .addHeader(Header.ContentType(MediaType.text.plain))
-          .addHeader("WWW-Authenticate", s"""Bearer error="insufficient_scope", resource_metadata="$resourceMetadataUrl"""")
+          .addHeader("WWW-Authenticate", bearerChallenge("insufficient_scope"))
     }
 
 }
 object McpHttp {
 
-  /** The OAuth posture of the server. [[unauthenticated]] is the zero-config default. */
+  final case class Config(mcpPath: List[String], resourceMetadataPath: List[String])
+  object Config {
+    val default: Config = Config(List("mcp"), List(".well-known", "oauth-protected-resource"))
+  }
+
+  /**
+    * The server's authentication wiring: the token [[McpTokenVerifier]] (absent = unauthenticated), the
+    * per-tool [[ScopePolicy]], and the optional RFC 9728 [[ProtectedResourceMetadata]] published for
+    * client discovery.
+    */
   final case class Auth(
       verifier: Option[McpTokenVerifier],
       scopePolicy: ScopePolicy,
@@ -161,23 +163,16 @@ object McpHttp {
   )
   object Auth {
 
-    /** No verifier: identity passthrough — no PRM, no 401, no scope checks. */
-    val unauthenticated: Auth =
-      Auth(None, ScopePolicy.none, None)
+    /** The zero-config default: no verifier, no scopes, no PRM — an unauthenticated server. */
+    val unauthenticated: Auth = Auth(None, ScopePolicy.none, None)
 
-    /** Bearer auth with a verifier + PRM, no scope requirement. */
+    def apply(verifier: McpTokenVerifier, scopePolicy: ScopePolicy, prm: ProtectedResourceMetadata): Auth =
+      Auth(verifier.some, scopePolicy, prm.some)
+
+    /** A bearer-authenticated server (no scope policy) publishing the given PRM. */
     def bearer(verifier: McpTokenVerifier, prm: ProtectedResourceMetadata): Auth =
       Auth(verifier.some, ScopePolicy.none, prm.some)
 
-    /** Bearer auth with a verifier + PRM + a scope policy. */
-    def bearer(verifier: McpTokenVerifier, prm: ProtectedResourceMetadata, scopePolicy: ScopePolicy): Auth =
-      Auth(verifier.some, scopePolicy, prm.some)
-
-  }
-
-  final case class Config(mcpPath: List[String], resourceMetadataPath: List[String])
-  object Config {
-    val default: Config = Config(List("mcp"), List(".well-known", "oauth-protected-resource"))
   }
 
   /** An unauthenticated MCP server's endpoints on the default paths. */
