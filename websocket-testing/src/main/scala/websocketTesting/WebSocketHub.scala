@@ -25,6 +25,7 @@ final class WebSocketHub[Send, Receive] private (
     channel: WebSocketChannel,
     inbound: Queue[WebSocketHub.Inbound[Receive]],
     closed: Promise[Nothing, WebSocketHub.CloseInfo],
+    closeRequested: Ref[Boolean],
     config: WebSocketHub.Config,
 )(using sendCodec: WsCodec[Send]) {
   import WebSocketHub.*
@@ -77,7 +78,8 @@ final class WebSocketHub[Send, Receive] private (
       case false if !status.sendable =>
         ZIO.fail(WsError.UnsendableCloseStatus(status))
       case false =>
-        ZIO.logInfo(s"hub.close.start : send Close(${status.code} = $status, $reason), then channel.shutdown") *>
+        closeRequested.set(true) *>
+          ZIO.logInfo(s"hub.close.start : send Close(${status.code} = $status, $reason), then channel.shutdown") *>
           channel.send(Read(WebSocketFrame.Close(status.code, reason))).mapError(WsError.SendFailure(_)) *>
           channel.shutdown *>
           closed.await.timeoutFail(WsError.CloseTimeout(config.closeTimeout))(config.closeTimeout) *>
@@ -100,8 +102,10 @@ object WebSocketHub {
   }
 
   /**
-    * What we learned from the peer's Close frame, if we saw one before `Unregistered`. `status` is `None` when
-    * no Close frame arrived (TCP dropped) or the peer sent an out-of-range code; an empty reason is `None`.
+    * How the connection ended. `status` is the peer's Close-frame code when we saw one; `None` when WE
+    * initiated the close (the peer's reply isn't observed) or the peer sent an out-of-range code; and the
+    * receive-only `AbnormalClosure` (1006) is synthesized — as the RFC intends — when the peer went away
+    * without any Close frame and we had not asked to close. An empty reason is `None`.
     */
   final case class CloseInfo(
       status: Option[WebSocketCloseStatus],
@@ -126,11 +130,17 @@ object WebSocketHub {
   private def closeInfoFrom(code: Int, reason: Option[String]): CloseInfo =
     CloseInfo(status = WebSocketCloseStatus.fromCode(code), reason = reason.filter(_.nonEmpty))
 
+  /** No Close frame from the peer and we didn't ask to close → the peer vanished: report 1006. */
+  private def finalCloseInfo(frame: CloseInfo, closeWasRequested: Boolean): CloseInfo =
+    if frame.status.isEmpty && !closeWasRequested then frame.copy(status = Some(WebSocketCloseStatus.Protocol1xxx.AbnormalClosure))
+    else frame
+
   private def makeApp[Receive](
       channelPromise: Promise[Nothing, WebSocketChannel],
       ready: Promise[Nothing, Unit],
       inbound: Queue[Inbound[Receive]],
       closed: Promise[Nothing, CloseInfo],
+      closeRequested: Ref[Boolean],
   )(using WsCodec[Receive]): WebSocketApp[Any] =
     Handler.webSocket { channel =>
       Ref.make(CloseInfo.none).flatMap { closeFrame =>
@@ -159,8 +169,10 @@ object WebSocketHub {
         // `ensuring` so the hub is told the connection is over on EVERY exit path (normal, failure, or
         // interruption when the enclosing scope closes) — otherwise `close`/`receive*` could wait forever.
         loop.ensuring {
-          closeFrame.get.flatMap { info => closed.succeed(info) *> inbound.offer(Inbound.Closed(info)) } *>
-            ZIO.logInfo("hub.handler.end")
+          closeFrame.get.zip(closeRequested.get).flatMap { (frame, requested) =>
+            val info: CloseInfo = finalCloseInfo(frame, requested)
+            closed.succeed(info) *> inbound.offer(Inbound.Closed(info)) *> ZIO.logInfo(s"hub.handler.end : $info")
+          }
         }
       }
     }.withConfig(WebSocketConfig.default.forwardCloseFrames(true).forwardPongFrames(true))
@@ -174,12 +186,13 @@ object WebSocketHub {
       ready <- Promise.make[Nothing, Unit]
       inbound <- Queue.unbounded[Inbound[Receive]]
       closed <- Promise.make[Nothing, CloseInfo]
+      closeRequested <- Ref.make(false)
       _ <- ZIO.logInfo(s"hub.connect : $url")
-      resp <- makeApp(channelPromise, ready, inbound, closed).connect(url).mapError(WsError.ConnectFailure(_))
+      resp <- makeApp(channelPromise, ready, inbound, closed, closeRequested).connect(url).mapError(WsError.ConnectFailure(_))
       _ <- ZIO.logInfo(s"hub.connect.response : ${resp.status}")
       channel <- channelPromise.await.timeoutFail(WsError.HandshakeTimeout(config.handshakeTimeout))(config.handshakeTimeout)
       _ <- ready.await.timeoutFail(WsError.HandshakeTimeout(config.handshakeTimeout))(config.handshakeTimeout)
-      hub = new WebSocketHub[Send, Receive](channel, inbound, closed, config)
+      hub = new WebSocketHub[Send, Receive](channel, inbound, closed, closeRequested, config)
       // Safety net: closing the scope closes the connection even if the caller never called `close`.
       // Registered AFTER `connect`'s own finalizer, so it runs BEFORE zio-http tears the channel down.
       _ <- ZIO.addFinalizer {
