@@ -970,6 +970,30 @@ lazy val `example-app`: Project =
       `oxygen-schema`.jvm % testAndCompile,
     )
 
+// EPHEMERAL (OFF-658): zio-http websocket prototype. JVM-only scratch project, not aggregated by
+// `example` and not published — meant to live on the `context-unit/task/OFF-658` branch only. Build:
+//   sbt websocket-testing/assembly   →   target/websocket-testing.jar
+lazy val `websocket-testing`: Project =
+  project
+    .in(file("websocket-testing"))
+    .enablePlugins(AssemblyPlugin)
+    .settings(
+      nonPublishedProjectSettings,
+      scalacOptions += "-experimental",
+      name := "websocket-testing",
+      description := "websocket-testing",
+      mainClass := Some("websocketTesting.WebSocketTestingMain"),
+      assemblyJarName := "../../../../../target/websocket-testing.jar",
+      assemblyMergeStrategy := {
+        case PathList("META-INF", "native-image", _*) => MergeStrategy.concat
+        case PathList("META-INF", _*)                 => MergeStrategy.discard
+        case _                                        => MergeStrategy.first
+      },
+    )
+    .dependsOn(
+      `oxygen-executable`.jvm % testAndCompile,
+    )
+
 val webComp: InputKey[Unit] = inputKey("webComp")
 val webCompDirs = settingKey[Seq[File]]("webCompDirs")
 
