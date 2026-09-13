@@ -1,5 +1,7 @@
 package websocketTesting
 
+import oxygen.predef.core.*
+
 /**
   * An RFC 6455 §7.4 websocket close code — NOT an HTTP status. A 16-bit value carried in a Close frame,
   * partitioned by range according to who owns the meaning:
@@ -22,36 +24,36 @@ object WebSocketCloseStatus {
 
   // =====| 1000–1999 : protocol |=====
 
-  /** Codes defined by the protocol. Assigned values are [[Protocol1xxx.Known]]; the rest are [[Protocol1xxx.Other]]. */
+  /** Codes defined by the protocol: the assigned [[Protocol1xxx.Known]] values, or [[Protocol1xxx.Other]]. */
   sealed trait Protocol1xxx extends WebSocketCloseStatus
   object Protocol1xxx {
 
     /**
-      * The assigned 1xxx codes. 1000–1011 + 1015 are RFC 6455; 1012–1014 were added to the IANA registry
+      * An assigned 1xxx code. 1000–1011 + 1015 are RFC 6455; 1012–1014 were added to the IANA registry
       * afterwards. `sendable = false` marks the codes an endpoint MUST NOT put on the wire — a library
       * synthesizes them locally to describe what happened (no Close frame / TCP dropped / TLS failed).
       */
-    enum Known(final val code: Int, final val sendable: Boolean) extends Protocol1xxx {
-      case NormalClosure extends Known(1000, true)
-      case GoingAway extends Known(1001, true)
-      case ProtocolError extends Known(1002, true)
-      case UnsupportedData extends Known(1003, true)
-      case NoStatusReceived extends Known(1005, false)
-      case AbnormalClosure extends Known(1006, false)
-      case InvalidFramePayloadData extends Known(1007, true)
-      case PolicyViolation extends Known(1008, true)
-      case MessageTooBig extends Known(1009, true)
-      case MandatoryExtension extends Known(1010, true)
-      case InternalServerError extends Known(1011, true)
-      case ServiceRestart extends Known(1012, true)
-      case TryAgainLater extends Known(1013, true)
-      case BadGateway extends Known(1014, true)
-      case TlsHandshake extends Known(1015, false)
-    }
+    sealed abstract class Known(final val code: Int, final val sendable: Boolean) extends Protocol1xxx derives StrictEnum
     object Known {
-      val all: Seq[Known] = Known.values.toSeq
-      def fromCode(code: Int): Option[Known] = all.find(_.code == code)
+      private lazy val byCode: Map[Int, Known] = StrictEnum[Known].enumValues.map { known => known.code -> known }.toMap
+      def fromCode(code: Int): Option[Known] = byCode.get(code)
     }
+
+    case object NormalClosure extends Known(1000, true)
+    case object GoingAway extends Known(1001, true)
+    case object ProtocolError extends Known(1002, true)
+    case object UnsupportedData extends Known(1003, true)
+    case object NoStatusReceived extends Known(1005, false)
+    case object AbnormalClosure extends Known(1006, false)
+    case object InvalidFramePayloadData extends Known(1007, true)
+    case object PolicyViolation extends Known(1008, true)
+    case object MessageTooBig extends Known(1009, true)
+    case object MandatoryExtension extends Known(1010, true)
+    case object InternalServerError extends Known(1011, true)
+    case object ServiceRestart extends Known(1012, true)
+    case object TryAgainLater extends Known(1013, true)
+    case object BadGateway extends Known(1014, true)
+    case object TlsHandshake extends Known(1015, false)
 
     /** A 1xxx code the protocol has not assigned (1004, 1016–1999). */
     final case class Other private[WebSocketCloseStatus] (code: Int) extends Protocol1xxx {

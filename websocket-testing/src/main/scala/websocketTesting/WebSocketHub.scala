@@ -63,7 +63,7 @@ final class WebSocketHub[Send, Receive] private (
 
   /** The SUPER important one — the lean form: a normal closure (1000) with no reason. */
   def close: IO[WsError, Unit] =
-    close(WebSocketCloseStatus.Protocol1xxx.Known.NormalClosure, None)
+    close(WebSocketCloseStatus.Protocol1xxx.NormalClosure, None)
 
   /**
     * Close with an explicit [[WebSocketCloseStatus]] + optional reason. Idempotent; bounded by
