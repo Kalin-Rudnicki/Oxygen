@@ -182,6 +182,35 @@ final case class ClientApp() extends CliApp[Any, ClientApp.Ctx] derives Compiled
       } yield ()
     }
 
+  @command
+  def probe(
+      @named rounds: Int = 20,
+      @named intervalMillis: Int = 500,
+  ): Effect =
+    withHub("probe", "/ws/1") { hub =>
+      for {
+        greeting <- hub.receive1
+        _ <- ZIO.logInfo(s"probe.greeting : $greeting; now ${rounds}x (send ping → await echo 1s) every ${intervalMillis}ms — kill the server meanwhile")
+        _ <- probeLoop(hub, 1, rounds, intervalMillis.millis)
+        info <- hub.awaitClosed.timeout(1.second)
+        _ <- ZIO.logInfo(s"probe.closeInfo : $info")
+      } yield ()
+    }
+
+  /** One send/echo round per tick until the hub reports closed, so the exact transition is visible. */
+  private def probeLoop(hub: WebSocketHub[String, String], round: Int, rounds: Int, interval: Duration): UIO[Unit] =
+    if round > rounds then ZIO.logInfo("probe : all rounds done, server still answering")
+    else
+      for {
+        sent <- hub.send(s"ping-$round").either
+        echo <- hub.receive1.either.timeout(1.second)
+        closedNow <- hub.isClosed
+        _ <- ZIO.logInfo(s"probe round $round : send=$sent echo=$echo isClosed=$closedNow")
+        _ <-
+          if closedNow then ZIO.logInfo(s"probe : hub is closed after round $round — stopping")
+          else Clock.sleep(interval) *> probeLoop(hub, round + 1, rounds, interval)
+      } yield ()
+
   // =====| step-1 baseline: contained mode (everything inside the handler) |=====
 
   @command
