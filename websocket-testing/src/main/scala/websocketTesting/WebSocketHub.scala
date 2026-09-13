@@ -1,8 +1,9 @@
 package websocketTesting
 
+import java.nio.charset.StandardCharsets
 import zio.*
 import zio.http.*
-import zio.http.ChannelEvent.{ExceptionCaught, Read, Unregistered, UserEvent, UserEventTriggered}
+import zio.http.ChannelEvent.{ExceptionCaught, Read, Registered, Unregistered, UserEvent, UserEventTriggered}
 import zio.stream.*
 
 /**
@@ -20,6 +21,10 @@ import zio.stream.*
   *   - `close` = send our own Close frame (so the code is ours, not Netty's default `1000/"Bye"`) +
   *     `channel.shutdown` + await the `Unregistered`-fed promise under a timeout. Idempotent. A scope
   *     finalizer calls it if the user didn't.
+  *
+  * The handler matches EVERY `ChannelEvent` and `WebSocketFrame` case explicitly (no catch-all), so a new
+  * case in zio-http is a compile error here, not a silently dropped event. Fragmented text messages (a
+  * non-final `Text` followed by `Continuation`s) are reassembled; binary is a typed failure (text-only codec).
   */
 final class WebSocketHub[Send, Receive] private (
     channel: WebSocketChannel,
@@ -122,6 +127,16 @@ object WebSocketHub {
     final case class Closed(info: CloseInfo) extends Inbound[Nothing]
   }
 
+  /** Fragmented-message state: a non-final `Text`/`Binary` opens one; `Continuation`s extend it until `isFinal`. */
+  private enum Fragments {
+    case Idle
+    case Text(buffer: Chunk[Byte])
+    case Binary // already reported as unsupported; continuations are swallowed until the final one
+  }
+
+  private def utf8Bytes(text: String): Chunk[Byte] = Chunk.fromArray(text.getBytes(StandardCharsets.UTF_8))
+  private def utf8String(bytes: Chunk[Byte]): String = new String(bytes.toArray, StandardCharsets.UTF_8)
+
   private def decodeInbound[Receive](text: String)(using codec: WsCodec[Receive]): Inbound[Receive] =
     codec.decode(text) match
       case Right(value) => Inbound.Message(value)
@@ -135,6 +150,38 @@ object WebSocketHub {
     if frame.status.isEmpty && !closeWasRequested then frame.copy(status = Some(WebSocketCloseStatus.Protocol1xxx.AbnormalClosure))
     else frame
 
+  /** Every `WebSocketFrame` case, explicitly. */
+  private def handleFrame[Receive](
+      frame: WebSocketFrame,
+      inbound: Queue[Inbound[Receive]],
+      closeFrame: Ref[CloseInfo],
+      fragments: Ref[Fragments],
+  )(using WsCodec[Receive]): UIO[Unit] =
+    // type patterns, not extractors: Text/Binary/Continuation have custom `unapply`s returning Option, which the
+    // exhaustivity checker treats as refutable — only a type test lets the compiler prove every case is covered
+    frame match
+      case text: WebSocketFrame.Text if text.isFinal =>
+        inbound.offer(decodeInbound[Receive](text.text)).unit
+      case text: WebSocketFrame.Text =>
+        ZIO.logDebug("hub.handler.fragment.start (text)") *> fragments.set(Fragments.Text(utf8Bytes(text.text)))
+      case continuation: WebSocketFrame.Continuation =>
+        fragments.get.flatMap {
+          case Fragments.Text(acc) if continuation.isFinal => fragments.set(Fragments.Idle) *> inbound.offer(decodeInbound[Receive](utf8String(acc ++ continuation.buffer))).unit
+          case Fragments.Text(acc)                         => fragments.set(Fragments.Text(acc ++ continuation.buffer))
+          case Fragments.Binary if continuation.isFinal    => fragments.set(Fragments.Idle)
+          case Fragments.Binary                            => ZIO.unit
+          case Fragments.Idle                              => inbound.offer(Inbound.Failure(WsError.UnexpectedContinuation)).unit
+        }
+      case binary: WebSocketFrame.Binary =>
+        fragments.set(if binary.isFinal then Fragments.Idle else Fragments.Binary) *>
+          inbound.offer(Inbound.Failure(WsError.UnsupportedBinaryFrame(binary.bytes.length, binary.isFinal))).unit
+      case WebSocketFrame.Ping =>
+        ZIO.logDebug("hub.handler.ping (Netty replies with Pong itself)")
+      case WebSocketFrame.Pong =>
+        ZIO.logDebug("hub.handler.pong")
+      case WebSocketFrame.Close(code, reason) =>
+        ZIO.logInfo(s"hub.handler.closeFrame : code=$code reason=$reason") *> closeFrame.set(closeInfoFrom(code, reason))
+
   private def makeApp[Receive](
       channelPromise: Promise[Nothing, WebSocketChannel],
       ready: Promise[Nothing, Unit],
@@ -143,26 +190,19 @@ object WebSocketHub {
       closeRequested: Ref[Boolean],
   )(using WsCodec[Receive]): WebSocketApp[Any] =
     Handler.webSocket { channel =>
-      Ref.make(CloseInfo.none).flatMap { closeFrame =>
+      (Ref.make(CloseInfo.none) <*> Ref.make[Fragments](Fragments.Idle)).flatMap { (closeFrame, fragments) =>
         val loop: Task[Unit] =
           for {
             _ <- ZIO.logInfo("hub.handler.start")
             _ <- channelPromise.succeed(channel) // ESCAPE: hand the channel out to the hub
+            // every ChannelEvent case, explicitly — `receiveAll` returns by itself on Unregistered / ExceptionCaught
             _ <- channel.receiveAll {
-              case UserEventTriggered(UserEvent.HandshakeComplete) =>
-                ZIO.logInfo("hub.handler.handshakeComplete") *> ready.succeed(())
-              case Read(WebSocketFrame.Text(text)) =>
-                inbound.offer(decodeInbound[Receive](text))
-              case Read(WebSocketFrame.Close(code, reason)) =>
-                ZIO.logInfo(s"hub.handler.closeFrame : code=$code reason=$reason") *>
-                  closeFrame.set(closeInfoFrom(code, reason))
-              case ExceptionCaught(cause) =>
-                ZIO.logError(s"hub.handler.exceptionCaught : ${cause.getMessage}") *>
-                  inbound.offer(Inbound.Failure(WsError.ExceptionCaught(cause)))
-              case Unregistered =>
-                ZIO.logInfo("hub.handler.unregistered")
-              case other =>
-                ZIO.logDebug(s"hub.handler.other : $other")
+              case Registered                                      => ZIO.logDebug("hub.handler.registered")
+              case UserEventTriggered(UserEvent.HandshakeComplete) => ZIO.logInfo("hub.handler.handshakeComplete") *> ready.succeed(())
+              case UserEventTriggered(UserEvent.HandshakeTimeout)  => ZIO.logError("hub.handler.handshakeTimeout (connect will fail via HandshakeTimeout)")
+              case Read(frame)                                     => handleFrame[Receive](frame, inbound, closeFrame, fragments)
+              case ExceptionCaught(cause) => ZIO.logError(s"hub.handler.exceptionCaught : ${cause.getMessage}") *> inbound.offer(Inbound.Failure(WsError.ExceptionCaught(cause)))
+              case Unregistered           => ZIO.logInfo("hub.handler.unregistered")
             }
           } yield ()
 

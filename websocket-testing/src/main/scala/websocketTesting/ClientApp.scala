@@ -4,7 +4,7 @@ import oxygen.cli.*
 import oxygen.executable.*
 import zio.*
 import zio.http.*
-import zio.http.ChannelEvent.{ExceptionCaught, Read, Unregistered, UserEvent, UserEventTriggered}
+import zio.http.ChannelEvent.{ExceptionCaught, Read, Registered, Unregistered, UserEvent, UserEventTriggered}
 
 /**
   * `client` sub-app: one `@command` per scenario, each driving a [[WebSocketHub]] against the server route
@@ -251,18 +251,17 @@ final case class ClientApp() extends CliApp[Any, ClientApp.Ctx] derives Compiled
         scriptFiber <- containedScript(channel, ready, count, closeBy).fork
         // `receiveAll` is the main loop: it returns once the channel is Unregistered (or an exception is caught)
         _ <- channel.receiveAll {
-          case UserEventTriggered(UserEvent.HandshakeComplete) =>
-            ZIO.logInfo("client.handshakeComplete") *> ready.succeed(())
-          case Read(WebSocketFrame.Text(text)) =>
-            ZIO.logInfo(s"client.received.text : $text")
-          case Read(WebSocketFrame.Close(status, reason)) =>
-            ZIO.logInfo(s"client.received.close : status=$status reason=$reason")
-          case ExceptionCaught(cause) =>
-            ZIO.logError(s"client.exceptionCaught : ${cause.getMessage}")
-          case Unregistered =>
-            ZIO.logInfo("client.unregistered (channel closed)")
-          case other =>
-            ZIO.logInfo(s"client.received.other : $other")
+          case Registered                                      => ZIO.logInfo("client.registered")
+          case UserEventTriggered(UserEvent.HandshakeComplete) => ZIO.logInfo("client.handshakeComplete") *> ready.succeed(())
+          case UserEventTriggered(UserEvent.HandshakeTimeout)  => ZIO.logError("client.handshakeTimeout")
+          case Read(text: WebSocketFrame.Text)                 => ZIO.logInfo(s"client.received.text : ${text.text} (isFinal=${text.isFinal})")
+          case Read(binary: WebSocketFrame.Binary)             => ZIO.logInfo(s"client.received.binary : ${binary.bytes.length} bytes (isFinal=${binary.isFinal})")
+          case Read(continuation: WebSocketFrame.Continuation) => ZIO.logInfo(s"client.received.continuation : ${continuation.buffer.length} bytes (isFinal=${continuation.isFinal})")
+          case Read(WebSocketFrame.Ping)                       => ZIO.logInfo("client.received.ping")
+          case Read(WebSocketFrame.Pong)                       => ZIO.logInfo("client.received.pong")
+          case Read(WebSocketFrame.Close(status, reason))      => ZIO.logInfo(s"client.received.close : status=$status reason=$reason")
+          case ExceptionCaught(cause)                          => ZIO.logError(s"client.exceptionCaught : ${cause.getMessage}")
+          case Unregistered                                    => ZIO.logInfo("client.unregistered (channel closed)")
         }
         _ <- ZIO.logInfo("client.channel.receiveAll.ended")
         scriptExit <- scriptFiber.await.timeout(2.seconds)

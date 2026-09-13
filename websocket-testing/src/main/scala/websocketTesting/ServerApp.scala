@@ -1,10 +1,11 @@
 package websocketTesting
 
+import java.nio.charset.StandardCharsets
 import oxygen.cli.*
 import oxygen.executable.*
 import zio.*
 import zio.http.*
-import zio.http.ChannelEvent.{ExceptionCaught, Read, Unregistered, UserEvent, UserEventTriggered}
+import zio.http.ChannelEvent.{ExceptionCaught, Read, Registered, Unregistered, UserEvent, UserEventTriggered}
 
 /**
   * `server` sub-app (`@execute`): one zio-http websocket app per route, each with different open/close
@@ -65,12 +66,19 @@ object ServerApp {
       ZIO.logInfo(s"$name.channel.start") *> handle(channel) *> ZIO.logInfo(s"$name.channel.end")
     }.withConfig(config)
 
-  /** The housekeeping events every app logs the same way; an app's `handle` covers the rest. */
+  /** Every event an app's `handle` didn't claim, logged the same way — exhaustive over `ChannelEvent` and `WebSocketFrame`, no catch-all. */
   private def defaultHandle(name: String): WebSocketChannelEvent => Task[Unit] = {
-    case Read(WebSocketFrame.Close(status, reason)) => ZIO.logInfo(s"$name.received.close : status=$status reason=$reason")
-    case ExceptionCaught(cause)                     => ZIO.logError(s"$name.exceptionCaught : ${cause.getMessage}")
-    case Unregistered                               => ZIO.logInfo(s"$name.unregistered")
-    case other                                      => ZIO.logInfo(s"$name.received.other : $other")
+    case Registered                                      => ZIO.logDebug(s"$name.registered")
+    case UserEventTriggered(UserEvent.HandshakeComplete) => ZIO.logDebug(s"$name.handshakeComplete (unhandled by this app)")
+    case UserEventTriggered(UserEvent.HandshakeTimeout)  => ZIO.logWarning(s"$name.handshakeTimeout")
+    case Read(text: WebSocketFrame.Text)                 => ZIO.logInfo(s"$name.received.unhandled.text : ${text.text} (isFinal=${text.isFinal})")
+    case Read(binary: WebSocketFrame.Binary)             => ZIO.logInfo(s"$name.received.unhandled.binary : ${binary.bytes.length} bytes (isFinal=${binary.isFinal})")
+    case Read(continuation: WebSocketFrame.Continuation) => ZIO.logInfo(s"$name.received.unhandled.continuation : ${continuation.buffer.length} bytes (isFinal=${continuation.isFinal})")
+    case Read(WebSocketFrame.Ping)                       => ZIO.logDebug(s"$name.received.ping")
+    case Read(WebSocketFrame.Pong)                       => ZIO.logDebug(s"$name.received.pong")
+    case Read(WebSocketFrame.Close(status, reason))      => ZIO.logInfo(s"$name.received.close : status=$status reason=$reason")
+    case ExceptionCaught(cause)                          => ZIO.logError(s"$name.exceptionCaught : ${cause.getMessage}")
+    case Unregistered                                    => ZIO.logInfo(s"$name.unregistered")
   }
 
   private def receiveLoop(name: String, channel: WebSocketChannel)(handle: PartialFunction[WebSocketChannelEvent, Task[Unit]]): Task[Unit] =
@@ -132,7 +140,10 @@ object ServerApp {
       receiveLoop("ws6-firehose", channel) {
         case UserEventTriggered(UserEvent.HandshakeComplete) =>
           ZIO.foreachDiscard(1 to 10) { i => channel.send(text(s"burst-$i")) } *>
-            ZIO.logInfo("ws6-firehose.burst-sent -> close 1000") *>
+            // one deliberately FRAGMENTED message (non-final Text + final Continuation) to exercise reassembly
+            channel.send(Read(WebSocketFrame.Text("burst-11-frag", false))) *>
+            channel.send(Read(WebSocketFrame.Continuation(Chunk.fromArray("mented".getBytes(StandardCharsets.UTF_8)), true))) *>
+            ZIO.logInfo("ws6-firehose.burst-sent (10 + 1 fragmented) -> close 1000") *>
             closeWith(channel, WebSocketCloseStatus.Protocol1xxx.NormalClosure, Some("burst complete"))
       }
     }
