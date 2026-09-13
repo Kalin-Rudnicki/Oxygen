@@ -1,4 +1,4 @@
-package websocketTesting
+package oxygen.http.websocket
 
 import java.nio.charset.StandardCharsets
 import zio.*
@@ -216,7 +216,7 @@ object WebSocketEvent {
   private def fromClose(code: Int, reason: Option[String]): WebSocketEvent[RawData] =
     WebSocketCloseStatus.fromCode(code) match
       case Some(status) => Close(status, reason.filter(_.nonEmpty)) // Netty encodes a missing reason as "" on the wire
-      case None         => ExceptionCaught(WsError.InvalidCloseCode(code))
+      case None         => ExceptionCaught(WebSocketError.InvalidCloseCode(code))
 
   // =====| convert2 : reassemble frames into messages (stateful) |=====
 
@@ -265,7 +265,7 @@ object WebSocketEvent {
     open.get.flatMap {
       case Open.Text(queue)   => queue.offer(Some(bytes)) *> endIfFinal(open, queue, isFinal).as(Chunk.empty)
       case Open.Binary(queue) => queue.offer(Some(bytes)) *> endIfFinal(open, queue, isFinal).as(Chunk.empty)
-      case Open.Idle          => ZIO.succeed(Chunk.single(ExceptionCaught(WsError.UnexpectedContinuation)))
+      case Open.Idle          => ZIO.succeed(Chunk.single(ExceptionCaught(WebSocketError.UnexpectedContinuation)))
     }
 
   private def endIfFinal(open: Ref[Open], queue: Queue[Option[Chunk[Byte]]], isFinal: Boolean): UIO[Unit] =

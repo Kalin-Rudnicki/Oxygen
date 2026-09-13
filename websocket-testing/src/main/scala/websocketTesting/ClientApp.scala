@@ -2,7 +2,8 @@ package websocketTesting
 
 import oxygen.cli.*
 import oxygen.executable.*
-import websocketTesting.WebSocketEvent.*
+import oxygen.http.websocket.*
+import oxygen.http.websocket.WebSocketEvent.*
 import zio.*
 import zio.http.*
 import zio.http.ChannelEvent.Read
@@ -41,7 +42,7 @@ final case class ClientApp() extends CliApp[Any, ClientApp.Ctx] derives Compiled
   // =====| shared runner |=====
 
   /** Connect a hub to `path`, run `script` under the ctx timeout inside our own scope, and log the teardown. */
-  private def withHub(name: String, path: String)(script: WebSocketHub[String, String] => IO[WsError, Unit]): Effect =
+  private def withHub(name: String, path: String)(script: WebSocketHub[String, String] => IO[WebSocketError, Unit]): Effect =
     ZIO.serviceWithZIO[Ctx] { ctx =>
       ZIO.logInfo(s"$name.start : ${ctx.baseUrl}$path") *>
         ZIO
@@ -71,7 +72,7 @@ final case class ClientApp() extends CliApp[Any, ClientApp.Ctx] derives Compiled
       @named closeStatus: Int = 1000,
       @named closeReason: Option[String],
   ): Effect =
-    ZIO.fromOption(WebSocketCloseStatus.fromCode(closeStatus)).orElseFail(WsError.InvalidCloseCode(closeStatus)).flatMap { status =>
+    ZIO.fromOption(WebSocketCloseStatus.fromCode(closeStatus)).orElseFail(WebSocketError.InvalidCloseCode(closeStatus)).flatMap { status =>
       withHub("echo", "/ws/1") { hub =>
         for {
           greeting <- hub.receive1

@@ -982,9 +982,6 @@ lazy val `websocket-testing`: Project =
       scalacOptions += "-experimental",
       name := "websocket-testing",
       description := "websocket-testing",
-      libraryDependencies ++= Seq(
-        zio.organization %% zio.http % zio.httpVersion,
-      ),
       mainClass := Some("websocketTesting.WebSocketTestingMain"),
       assemblyJarName := "../../../../../target/websocket-testing.jar",
       assemblyMergeStrategy := {
@@ -995,6 +992,7 @@ lazy val `websocket-testing`: Project =
     )
     .dependsOn(
       `oxygen-executable`.jvm % testAndCompile,
+      `oxygen-http`.jvm % testAndCompile,
     )
 
 val webComp: InputKey[Unit] = inputKey("webComp")

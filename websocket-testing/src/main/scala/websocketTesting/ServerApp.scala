@@ -3,7 +3,8 @@ package websocketTesting
 import java.nio.charset.StandardCharsets
 import oxygen.cli.*
 import oxygen.executable.*
-import websocketTesting.WebSocketEvent.*
+import oxygen.http.websocket.*
+import oxygen.http.websocket.WebSocketEvent.*
 import zio.*
 import zio.http.*
 import zio.http.ChannelEvent.Read

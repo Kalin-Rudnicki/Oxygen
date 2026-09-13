@@ -1,56 +1,56 @@
-package websocketTesting
+package oxygen.http.websocket
 
 import oxygen.predef.core.*
 import zio.Duration
 
-/** Errors surfaced by [[WebSocketHub]]. Follows the Oxygen error convention (`oxygen.core.error.Error`). */
-sealed trait WsError extends Error
-object WsError {
+/** Errors surfaced by [[WebSocketHub]] and the [[WebSocketEvent]] pipeline. Follows the Oxygen error convention (`oxygen.core.error.Error`). */
+sealed trait WebSocketError extends Error
+object WebSocketError {
 
-  final case class ConnectFailure(cause: Throwable) extends WsError {
+  final case class ConnectFailure(cause: Throwable) extends WebSocketError {
     override def errorMessage: Text = Text.fromString("websocket failed to connect")
     override def causes: ArraySeq[Error] = ArraySeq(Error.fromThrowable(cause))
   }
 
-  final case class HandshakeTimeout(after: Duration) extends WsError {
+  final case class HandshakeTimeout(after: Duration) extends WebSocketError {
     override def errorMessage: Text = Text.fromString(s"websocket handshake did not complete within $after")
   }
 
-  final case class SendFailure(cause: Throwable) extends WsError {
+  final case class SendFailure(cause: Throwable) extends WebSocketError {
     override def errorMessage: Text = Text.fromString("websocket send failed")
     override def causes: ArraySeq[Error] = ArraySeq(Error.fromThrowable(cause))
   }
 
-  final case class DecodingFailure(raw: String, error: String) extends WsError {
+  final case class DecodingFailure(raw: String, error: String) extends WebSocketError {
     override def errorMessage: Text = Text.fromString(s"failed to decode websocket message: $error\n\n$raw")
   }
 
-  final case class ExceptionCaught(cause: Throwable) extends WsError {
+  final case class ExceptionCaught(cause: Throwable) extends WebSocketError {
     override def errorMessage: Text = Text.fromString("websocket channel raised an exception")
     override def causes: ArraySeq[Error] = ArraySeq(Error.fromThrowable(cause))
   }
 
-  case object Closed extends WsError {
+  case object Closed extends WebSocketError {
     override def errorMessage: Text = Text.fromString("websocket is closed")
   }
 
-  final case class CloseTimeout(after: Duration) extends WsError {
+  final case class CloseTimeout(after: Duration) extends WebSocketError {
     override def errorMessage: Text = Text.fromString(s"websocket did not close within $after")
   }
 
-  final case class UnsendableCloseStatus(status: WebSocketCloseStatus) extends WsError {
+  final case class UnsendableCloseStatus(status: WebSocketCloseStatus) extends WebSocketError {
     override def errorMessage: Text = Text.fromString(s"close code ${status.code} ($status) is receive-only and must never be sent by an endpoint")
   }
 
-  final case class UnsupportedBinaryMessage(bytes: Int) extends WsError {
+  final case class UnsupportedBinaryMessage(bytes: Int) extends WebSocketError {
     override def errorMessage: Text = Text.fromString(s"received a binary message ($bytes bytes) but the hub's codec is text-only")
   }
 
-  case object UnexpectedContinuation extends WsError {
+  case object UnexpectedContinuation extends WebSocketError {
     override def errorMessage: Text = Text.fromString("received a continuation frame with no fragmented message in progress (protocol violation)")
   }
 
-  final case class InvalidCloseCode(code: Int) extends WsError {
+  final case class InvalidCloseCode(code: Int) extends WebSocketError {
     override def errorMessage: Text = Text.fromString(s"$code is not a valid websocket close code (1000–4999)")
   }
 

@@ -1,4 +1,4 @@
-package websocketTesting
+package oxygen.http.websocket
 
 import oxygen.meta.{given, *}
 import oxygen.predef.core.*
