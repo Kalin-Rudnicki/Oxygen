@@ -1,6 +1,9 @@
 package websocketTesting
 
+import oxygen.meta.{given, *}
 import oxygen.predef.core.*
+import oxygen.quoted.*
+import scala.quoted.*
 
 /**
   * An RFC 6455 §7.4 websocket close code — NOT an HTTP status. A 16-bit value carried in a Close frame,
@@ -21,6 +24,100 @@ sealed trait WebSocketCloseStatus {
   def sendable: Boolean
 }
 object WebSocketCloseStatus {
+
+  //////////////////////////////////////////////////////////////////////////////////////////////////////
+  //      Category
+  //////////////////////////////////////////////////////////////////////////////////////////////////////
+
+  enum Category(final val minInclusive: Int, final val digit: Int) {
+    final val maxExclusive: Int = minInclusive + 1000
+
+    // FIX-PRE-MERGE (KR) : prefix actual names
+    case `1xxx` extends Category(1000, 1)
+    case `2xxx` extends Category(2000, 2)
+    case `3xxx` extends Category(3000, 3)
+    case `4xxx` extends Category(4000, 4)
+
+  }
+  object Category {
+
+    given strictEnum: StrictEnum[Category] = StrictEnum.derived
+    given toExpr: ToExprT[Category] = ToExprT.derived
+    val enumValues: Seq[Category] = strictEnum.enumValues
+
+    def option(int: Int): Option[Category] =
+      enumValues.find { c => c.minInclusive <= int && int < c.maxExclusive }
+
+    def either(int: Int): Either[String, Category] =
+      option(int).toRight { s"Invalid WebsocketCloseStatus.Category ($int), must be 1000 <= _ < 5000`" }
+
+  }
+
+  //////////////////////////////////////////////////////////////////////////////////////////////////////
+  //      Suffix
+  //////////////////////////////////////////////////////////////////////////////////////////////////////
+
+  opaque type Suffix = Int
+  object Suffix {
+
+    extension (self: Suffix) def unwrap: Int = self
+
+    def applyExpr(intExpr: Expr[Int])(using Quotes): Expr[Suffix] = {
+      val intValue: Int = intExpr.evalRequired("Must be a compile-time int value")
+      val parsedValue: Suffix = Suffix.either(intValue) match
+        case Right(value) => value
+        case Left(error)  => report.errorAndAbort(error)
+      Expr { parsedValue }
+    }
+
+    def option(int: Int): Option[Suffix] =
+      Option.when(int >= 0 && int < 1000)(int)
+
+    def either(int: Int): Either[String, Suffix] =
+      option(int).toRight { s"Invalid WebsocketCloseStatus.Suffix ($int), must be `0 <= _ < 1000`" }
+
+    def unsafe(int: Int): Suffix = either(int) match
+      case Right(value) => value
+      case Left(error)  => throw Error(error)
+
+    inline def apply(inline int: Int): Suffix = ${ applyExpr('int) }
+
+  }
+
+  //////////////////////////////////////////////////////////////////////////////////////////////////////
+  //      Pair
+  //////////////////////////////////////////////////////////////////////////////////////////////////////
+
+  final case class Pair(category: Category, suffix: Suffix)
+  object Pair {
+
+    def applyExpr(intExpr: Expr[Int])(using Quotes): Expr[Pair] = {
+      val intValue: Int = intExpr.evalRequired("Must be a compile-time int value")
+      val parsedValue: Pair = Pair.either(intValue) match
+        case Right(value) => value
+        case Left(error)  => report.errorAndAbort(error)
+      '{ Pair(${ Expr(parsedValue.category) }, ${ Expr(parsedValue.suffix) }) }
+    }
+
+    def option(int: Int): Option[Pair] =
+      for {
+        category <- Category.option(int)
+        suffix <- Suffix.option(int - category.minInclusive)
+      } yield Pair(category, suffix)
+
+    def either(int: Int): Either[String, Pair] =
+      for {
+        category <- Category.either(int)
+        suffix <- Suffix.either(int - category.minInclusive)
+      } yield Pair(category, suffix)
+
+    inline def apply(inline int: Int): Pair = ${ applyExpr('int) }
+
+  }
+
+  //////////////////////////////////////////////////////////////////////////////////////////////////////
+  //      Sub-Types
+  //////////////////////////////////////////////////////////////////////////////////////////////////////
 
   // =====| 1000–1999 : protocol |=====
 
