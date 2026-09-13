@@ -20,6 +20,7 @@ import scala.quoted.*
   * Only `Protocol1xxx` has assigned values, so only it splits into `Known` / `Other`.
   */
 sealed trait WebSocketCloseStatus {
+
   val category: WebSocketCloseStatus.Category
   val suffix: WebSocketCloseStatus.Suffix
   final def pair: WebSocketCloseStatus.Pair = WebSocketCloseStatus.Pair(category, suffix)
@@ -27,6 +28,9 @@ sealed trait WebSocketCloseStatus {
 
   /** Some protocol codes are reserved for the *receiving* side to report (no frame ever carries them). */
   def sendable: Boolean
+
+  override final def toString: String = s"WebSocketCloseStatus($code)"
+
 }
 object WebSocketCloseStatus {
 
@@ -37,7 +41,6 @@ object WebSocketCloseStatus {
   enum Category(final val minInclusive: Int, final val digit: Int) {
     final val maxExclusive: Int = minInclusive + 1000
 
-    // FIX-PRE-MERGE (KR) : prefix actual names
     case `1xxx` extends Category(1000, 1)
     case `2xxx` extends Category(2000, 2)
     case `3xxx` extends Category(3000, 3)
