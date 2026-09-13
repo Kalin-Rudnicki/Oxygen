@@ -60,13 +60,20 @@ final class WebSocketHub[Send, Receive] private (
       }
     }
 
-  /** The SUPER important one. Idempotent; bounded by `closeTimeout`. */
-  def close: IO[WsError, Unit] =
+  /**
+    * The SUPER important one. Idempotent; bounded by `closeTimeout`.
+    *
+    * `status` is the RFC 6455 close code (NOT an HTTP status): 1000 = normal closure, 1001 = going away,
+    * 3000–3999 = IANA-registered, 4000–4999 = app-private. `channel.shutdown` alone always sends Netty's
+    * default `1000 / "Bye"`, so to control the code we send the Close frame ourselves first.
+    */
+  def close(status: Int = 1000, reason: Option[String] = None): IO[WsError, Unit] =
     closed.isDone.flatMap {
       case true =>
         ZIO.logInfo("hub.close : already closed")
       case false =>
-        ZIO.logInfo("hub.close.start (channel.shutdown)") *>
+        ZIO.logInfo(s"hub.close.start : send Close($status, $reason), then channel.shutdown") *>
+          channel.send(Read(WebSocketFrame.Close(status, reason))).mapError(WsError.SendFailure(_)) *>
           channel.shutdown *>
           closed.await.timeoutFail(WsError.CloseTimeout(closeTimeout))(closeTimeout) *>
           ZIO.logInfo("hub.close.done (Unregistered observed)")
@@ -151,7 +158,7 @@ object WebSocketHub {
       // Registered AFTER `connect`'s own finalizer, so it runs BEFORE zio-http tears the channel down.
       _ <- ZIO.addFinalizer {
         ZIO.logInfo("hub.finalizer.start") *>
-          hub.close.catchAll { e => ZIO.logError(s"hub.finalizer.close failed : ${e.getMessage}") } *>
+          hub.close().catchAll { e => ZIO.logError(s"hub.finalizer.close failed : ${e.getMessage}") } *>
           ZIO.logInfo("hub.finalizer.end")
       }
       _ <- ZIO.logInfo("hub.connect.ready")

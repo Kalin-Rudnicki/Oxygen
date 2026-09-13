@@ -24,7 +24,14 @@ final case class ClientApp() extends CliApp[Any, Any] derives CompiledCliApp.Der
 
   // ── STEP 2: hub mode ─────────────────────────────────────────────────────────────────────────────────
 
-  private def hubScript(hub: WebSocketHub[String, String], count: Int, closeBy: String, skipClose: Boolean): IO[WsError, Unit] =
+  private def hubScript(
+      hub: WebSocketHub[String, String],
+      count: Int,
+      closeBy: String,
+      skipClose: Boolean,
+      closeStatus: Int,
+      closeReason: Option[String],
+  ): IO[WsError, Unit] =
     for {
       greeting <- hub.receive1
       _ <- ZIO.logInfo(s"hub.client.receive1 (greeting) : $greeting")
@@ -43,15 +50,23 @@ final case class ClientApp() extends CliApp[Any, Any] derives CompiledCliApp.Der
         case _ if skipClose =>
           ZIO.logInfo("hub.client : --skip-close → NOT calling close; relying on the scope finalizer")
         case _ =>
-          ZIO.logInfo("hub.client.close (CLIENT terminates)") *>
-            hub.close
+          ZIO.logInfo(s"hub.client.close($closeStatus, $closeReason) (CLIENT terminates)") *>
+            hub.close(closeStatus, closeReason)
       }
     } yield ()
 
-  private def hubRun(url: String, count: Int, closeBy: String, skipClose: Boolean, timeoutSeconds: Int): ZIO[Client & Scope, WsError, Unit] =
+  private def hubRun(
+      url: String,
+      count: Int,
+      closeBy: String,
+      skipClose: Boolean,
+      closeStatus: Int,
+      closeReason: Option[String],
+      timeoutSeconds: Int,
+  ): ZIO[Client & Scope, WsError, Unit] =
     for {
       hub <- WebSocketHub.connect[String, String](url)
-      outcome <- hubScript(hub, count, closeBy, skipClose).timeout(timeoutSeconds.seconds)
+      outcome <- hubScript(hub, count, closeBy, skipClose, closeStatus, closeReason).timeout(timeoutSeconds.seconds)
       _ <- outcome match {
         case Some(_) => ZIO.logInfo("hub.client.script.done")
         case None    => ZIO.logError(s"hub.client.script.TIMEOUT after ${timeoutSeconds}s — POSSIBLE DEADLOCK")
@@ -136,15 +151,17 @@ final case class ClientApp() extends CliApp[Any, Any] derives CompiledCliApp.Der
       @named count: Int = 3,
       @named closeBy: String = "client",
       @flag @longName("skip-close") skipClose: Boolean = false,
+      @named closeStatus: Int = 1000,
+      @named closeReason: Option[String],
       @named timeoutSeconds: Int = 15,
   ): Effect =
     for {
-      _ <- ZIO.logInfo(s"client.start url=$url mode=$mode count=$count closeBy=$closeBy skipClose=$skipClose")
+      _ <- ZIO.logInfo(s"client.start url=$url mode=$mode count=$count closeBy=$closeBy skipClose=$skipClose closeStatus=$closeStatus closeReason=$closeReason")
       _ <- ZIO
         .scoped {
           mode match {
             case "contained" => containedRun(url, count, closeBy, timeoutSeconds)
-            case _           => hubRun(url, count, closeBy, skipClose, timeoutSeconds)
+            case _           => hubRun(url, count, closeBy, skipClose, closeStatus, closeReason, timeoutSeconds)
           }
         }
         .provide(Client.default)
