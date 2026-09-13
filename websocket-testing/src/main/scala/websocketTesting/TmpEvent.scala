@@ -37,36 +37,48 @@ import zio.stream.*
 sealed trait TmpEvent[+A]
 object TmpEvent {
 
+  /**
+    * An event narrowed to a chosen non-data tier, or data. A union rather than an `Either`: both halves are
+    * already `TmpEvent`s, so `DataOr[ND, A] <: TmpEvent[A]` — a refined stream is still an event stream, no
+    * wrapping, and a `match` over it is exhaustivity-checked.
+    */
+  type DataOr[+ND <: TmpEvent.NonData, +A] = ND | TmpEvent.Data[A]
+
   /** Every event that carries no payload — the lifecycle and control events. `TmpEvent[Nothing]`, so it fits any data tier. */
   sealed trait NonData extends TmpEvent[Nothing]
-  // TODO (KR) : add other levels of nesting for "tiers of likelihood you care"
+
+  /** The WebSocket-protocol layer: the handshake, control frames, and the peer's Close. What an app usually cares about. */
+  sealed trait ProtocolNonData extends TmpEvent.NonData
+
+  /** The transport (Netty channel) layer: the socket coming and going, and pipeline failures. Plumbing. */
+  sealed trait TransportNonData extends TmpEvent.NonData
 
   /** Netty: handler attached, TCP up, still plain HTTP — frames can't flow yet. Opens the transport. */
-  case object Registered extends TmpEvent.NonData
+  case object Registered extends TmpEvent.TransportNonData
 
   /** Protocol: the HTTP Upgrade finished (101 Switching Protocols) — frames may flow from here; gate sends on this. */
-  case object HandshakeComplete extends TmpEvent.NonData
+  case object HandshakeComplete extends TmpEvent.ProtocolNonData
 
   /** Protocol: the Upgrade never completed in time; the connect fails. */
-  case object HandshakeTimeout extends TmpEvent.NonData
+  case object HandshakeTimeout extends TmpEvent.ProtocolNonData
 
   /** A payload event; `A` is the data tier (raw frame → whole message → collected message). */
   final case class Data[+A](value: A) extends TmpEvent[A]
 
   /** Control frame from the peer — rarely seen by the app: Netty answers pings itself and does not forward them. */
-  case object Ping extends TmpEvent.NonData
+  case object Ping extends TmpEvent.ProtocolNonData
 
   /** Control frame from the peer, forwarded only with `forwardPongFrames`. */
-  case object Pong extends TmpEvent.NonData
+  case object Pong extends TmpEvent.ProtocolNonData
 
   /** Protocol: the peer sent a Close frame — the START of the closing handshake (code + reason); TCP is still open. Absent when the peer just vanished. */
-  final case class Close(status: WebSocketCloseStatus, reason: Option[String]) extends TmpEvent.NonData
+  final case class Close(status: WebSocketCloseStatus, reason: Option[String]) extends TmpEvent.ProtocolNonData
 
   /** Netty reported a failure on the channel; `Unregistered` still follows. */
-  final case class ExceptionCaught(cause: Throwable) extends TmpEvent.NonData
+  final case class ExceptionCaught(cause: Throwable) extends TmpEvent.TransportNonData
 
   /** Netty: the channel is gone — the ONE authoritative, always-fired "it's over". Closes the transport. */
-  case object Unregistered extends TmpEvent.NonData
+  case object Unregistered extends TmpEvent.TransportNonData
 
   //////////////////////////////////////////////////////////////////////////////////////////////////////
   //      Data Types
