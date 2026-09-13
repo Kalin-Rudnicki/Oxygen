@@ -8,8 +8,8 @@ import zio.stream.*
 
 /**
   * A typed mirror of zio-http's `WebSocketChannelEvent`, with the data payload lifted into a type parameter so
-  * the same event ADT can carry raw frames ([[TmpEvent.RawData]]), whole messages ([[TmpEvent.RichData]]) or
-  * collected messages ([[TmpEvent.RichData.Const]]) as it moves through `convert1` / `convert2` / `convert3`.
+  * the same event ADT can carry raw frames ([[WebSocketEvent.RawData]]), whole messages ([[WebSocketEvent.RichData]]) or
+  * collected messages ([[WebSocketEvent.RichData.Const]]) as it moves through `convert1` / `convert2` / `convert3`.
   *
   * The lifecycle events come from TWO layers, interleaved — Netty's channel lifecycle and the WebSocket
   * protocol's — which is why there are four bookends rather than two. Observed order, on every connection:
@@ -34,51 +34,51 @@ import zio.stream.*
   *   - `ExceptionCaught` sits in between as "something broke"; `Unregistered` still follows it.
   *   - `HandshakeTimeout` is `HandshakeComplete`'s failure sibling: the Upgrade never finished in time.
   */
-sealed trait TmpEvent[+A]
-object TmpEvent {
+sealed trait WebSocketEvent[+A]
+object WebSocketEvent {
 
   /**
     * An event narrowed to a chosen non-data tier, or data. A union rather than an `Either`: both halves are
-    * already `TmpEvent`s, so `DataOr[ND, A] <: TmpEvent[A]` — a refined stream is still an event stream, no
+    * already `WebSocketEvent`s, so `DataOr[ND, A] <: WebSocketEvent[A]` — a refined stream is still an event stream, no
     * wrapping, and a `match` over it is exhaustivity-checked.
     */
-  type DataOr[+ND <: TmpEvent.NonData, +A] = ND | TmpEvent.Data[A]
+  type DataOr[+ND <: WebSocketEvent.NonData, +A] = ND | WebSocketEvent.Data[A]
 
-  /** Every event that carries no payload — the lifecycle and control events. `TmpEvent[Nothing]`, so it fits any data tier. */
-  sealed trait NonData extends TmpEvent[Nothing]
+  /** Every event that carries no payload — the lifecycle and control events. `WebSocketEvent[Nothing]`, so it fits any data tier. */
+  sealed trait NonData extends WebSocketEvent[Nothing]
 
   /** The WebSocket-protocol layer: the handshake, control frames, and the peer's Close. What an app usually cares about. */
-  sealed trait ProtocolNonData extends TmpEvent.NonData
+  sealed trait ProtocolNonData extends WebSocketEvent.NonData
 
   /** The transport (Netty channel) layer: the socket coming and going, and pipeline failures. Plumbing. */
-  sealed trait TransportNonData extends TmpEvent.NonData
+  sealed trait TransportNonData extends WebSocketEvent.NonData
 
   /** Netty: handler attached, TCP up, still plain HTTP — frames can't flow yet. Opens the transport. */
-  case object Registered extends TmpEvent.TransportNonData
+  case object Registered extends WebSocketEvent.TransportNonData
 
   /** Protocol: the HTTP Upgrade finished (101 Switching Protocols) — frames may flow from here; gate sends on this. */
-  case object HandshakeComplete extends TmpEvent.ProtocolNonData
+  case object HandshakeComplete extends WebSocketEvent.ProtocolNonData
 
   /** Protocol: the Upgrade never completed in time; the connect fails. */
-  case object HandshakeTimeout extends TmpEvent.ProtocolNonData
+  case object HandshakeTimeout extends WebSocketEvent.ProtocolNonData
 
   /** A payload event; `A` is the data tier (raw frame → whole message → collected message). */
-  final case class Data[+A](value: A) extends TmpEvent[A]
+  final case class Data[+A](value: A) extends WebSocketEvent[A]
 
   /** Control frame from the peer — rarely seen by the app: Netty answers pings itself and does not forward them. */
-  case object Ping extends TmpEvent.ProtocolNonData
+  case object Ping extends WebSocketEvent.ProtocolNonData
 
   /** Control frame from the peer, forwarded only with `forwardPongFrames`. */
-  case object Pong extends TmpEvent.ProtocolNonData
+  case object Pong extends WebSocketEvent.ProtocolNonData
 
   /** Protocol: the peer sent a Close frame — the START of the closing handshake (code + reason); TCP is still open. Absent when the peer just vanished. */
-  final case class Close(status: WebSocketCloseStatus, reason: Option[String]) extends TmpEvent.ProtocolNonData
+  final case class Close(status: WebSocketCloseStatus, reason: Option[String]) extends WebSocketEvent.ProtocolNonData
 
   /** Netty reported a failure on the channel; `Unregistered` still follows. */
-  final case class ExceptionCaught(cause: Throwable) extends TmpEvent.TransportNonData
+  final case class ExceptionCaught(cause: Throwable) extends WebSocketEvent.TransportNonData
 
   /** Netty: the channel is gone — the ONE authoritative, always-fired "it's over". Closes the transport. */
-  case object Unregistered extends TmpEvent.TransportNonData
+  case object Unregistered extends WebSocketEvent.TransportNonData
 
   //////////////////////////////////////////////////////////////////////////////////////////////////////
   //      Data Types
@@ -127,7 +127,7 @@ object TmpEvent {
       * A fragmented text message, delivered as its parts arrive. Backed by a queue that `convert2` feeds;
       * `None` marks the end of the message. Consume-once: the parts are taken from the queue.
       */
-    final class TextStream private[TmpEvent] (
+    final class TextStream private[WebSocketEvent] (
         queue: Queue[Option[String]],
         // TODO (KR) : mutex / consume-once guard
     ) extends RichData.Stream {
@@ -141,7 +141,7 @@ object TmpEvent {
     }
 
     /** A fragmented binary message, delivered as its parts arrive. Same shape as [[TextStream]]. */
-    final class BinaryStream private[TmpEvent] (
+    final class BinaryStream private[WebSocketEvent] (
         queue: Queue[Option[Chunk[Byte]]],
         // TODO (KR) : mutex / consume-once guard
     ) extends RichData.Stream {
@@ -160,16 +160,16 @@ object TmpEvent {
   //      Transforms
   //////////////////////////////////////////////////////////////////////////////////////////////////////
 
-  // TODO (KR) : add some type magic to be able to operate on sub-types of `TmpEvent`
+  // TODO (KR) : add some type magic to be able to operate on sub-types of `WebSocketEvent`
   // TODO (KR) : probably use ZPipeline
 
-  // =====| convert1 : zio-http event -> TmpEvent[RawData] (pure, total, exhaustive) |=====
+  // =====| convert1 : zio-http event -> WebSocketEvent[RawData] (pure, total, exhaustive) |=====
 
   extension [R, E](self: ZStream[R, E, WebSocketChannelEvent])
-    def convert1: ZStream[R, E, TmpEvent[TmpEvent.RawData]] =
+    def convert1: ZStream[R, E, WebSocketEvent[WebSocketEvent.RawData]] =
       self.map(fromChannelEvent)
 
-  private def fromChannelEvent(event: WebSocketChannelEvent): TmpEvent[RawData] =
+  private def fromChannelEvent(event: WebSocketChannelEvent): WebSocketEvent[RawData] =
     event match
       case ChannelEvent.Registered                                      => Registered
       case ChannelEvent.UserEventTriggered(UserEvent.HandshakeComplete) => HandshakeComplete
@@ -179,7 +179,7 @@ object TmpEvent {
       case ChannelEvent.Unregistered                                    => Unregistered
 
   // type patterns for Text/Binary/Continuation: their custom Option-returning `unapply`s can't prove exhaustivity
-  private def fromFrame(frame: WebSocketFrame): TmpEvent[RawData] =
+  private def fromFrame(frame: WebSocketFrame): WebSocketEvent[RawData] =
     frame match
       case text: WebSocketFrame.Text                 => Data(RawData.Text(text.text, text.isFinal))
       case binary: WebSocketFrame.Binary             => Data(RawData.Binary(binary.bytes, binary.isFinal))
@@ -189,7 +189,7 @@ object TmpEvent {
       case WebSocketFrame.Close(code, reason)        => fromClose(code, reason)
 
   /** A peer may send an out-of-range close code; `E` can't change here, so that protocol violation becomes an event. */
-  private def fromClose(code: Int, reason: Option[String]): TmpEvent[RawData] =
+  private def fromClose(code: Int, reason: Option[String]): WebSocketEvent[RawData] =
     WebSocketCloseStatus.fromCode(code) match
       case Some(status) => Close(status, reason.filter(_.nonEmpty)) // Netty encodes a missing reason as "" on the wire
       case None         => ExceptionCaught(WsError.InvalidCloseCode(code))
@@ -203,13 +203,13 @@ object TmpEvent {
     case Binary(queue: Queue[Option[Chunk[Byte]]])
   }
 
-  extension [R, E](self: ZStream[R, E, TmpEvent[TmpEvent.RawData]])
-    def convert2: ZStream[R, E, TmpEvent[TmpEvent.RichData]] =
+  extension [R, E](self: ZStream[R, E, WebSocketEvent[WebSocketEvent.RawData]])
+    def convert2: ZStream[R, E, WebSocketEvent[WebSocketEvent.RichData]] =
       ZStream.unwrap {
         Ref.make[Open](Open.Idle).map { open => self.mapConcatZIO { event => enrich(open, event) } }
       }
 
-  private def enrich(open: Ref[Open], event: TmpEvent[RawData]): UIO[Chunk[TmpEvent[RichData]]] =
+  private def enrich(open: Ref[Open], event: WebSocketEvent[RawData]): UIO[Chunk[WebSocketEvent[RichData]]] =
     event match
       case Data(RawData.Text(text, isFinal))                      => onMessageStart(open, isFinal, RichData.ConstText(text), openText(text))
       case Data(RawData.Binary(bytes, isFinal))                   => onMessageStart(open, isFinal, RichData.ConstBinary(bytes), openBinary(bytes))
@@ -222,7 +222,7 @@ object TmpEvent {
         ZIO.succeed(Chunk.single(nonData))
 
   /** A new Text/Binary frame: a whole message if final, else it opens a fragmented one. Either way it supersedes any message left open (a protocol violation). */
-  private def onMessageStart(open: Ref[Open], isFinal: Boolean, const: => RichData.Const, start: UIO[(Open, RichData.Stream)]): UIO[Chunk[TmpEvent[RichData]]] =
+  private def onMessageStart(open: Ref[Open], isFinal: Boolean, const: => RichData.Const, start: UIO[(Open, RichData.Stream)]): UIO[Chunk[WebSocketEvent[RichData]]] =
     endOpen(open) *> {
       if isFinal then ZIO.succeed(Chunk.single(Data(const)))
       else start.flatMap { (state, stream) => open.set(state).as(Chunk.single(Data(stream))) }
@@ -235,7 +235,7 @@ object TmpEvent {
     Queue.unbounded[Option[Chunk[Byte]]].flatMap { queue => queue.offer(Some(first)).as((Open.Binary(queue), new RichData.BinaryStream(queue))) }
 
   /** Continuations feed the open message and emit nothing downstream; the final one ends it. Without an open message they are a protocol violation. */
-  private def onContinuation(open: Ref[Open], bytes: Chunk[Byte], isFinal: Boolean): UIO[Chunk[TmpEvent[RichData]]] =
+  private def onContinuation(open: Ref[Open], bytes: Chunk[Byte], isFinal: Boolean): UIO[Chunk[WebSocketEvent[RichData]]] =
     open.get.flatMap {
       // a text fragment need not end on a UTF-8 boundary (only the whole message must be valid UTF-8): decoding per chunk can split a multi-byte char
       case Open.Text(queue)   => queue.offer(Some(new String(bytes.toArray, StandardCharsets.UTF_8))) *> endIfFinal(open, queue, isFinal).as(Chunk.empty)
@@ -256,8 +256,8 @@ object TmpEvent {
 
   // =====| convert3 : collect streams into consts |=====
 
-  extension [R, E](self: ZStream[R, E, TmpEvent[TmpEvent.RichData]])
-    def convert3: ZStream[R, E, TmpEvent[TmpEvent.RichData.Const]] =
+  extension [R, E](self: ZStream[R, E, WebSocketEvent[WebSocketEvent.RichData]])
+    def convert3: ZStream[R, E, WebSocketEvent[WebSocketEvent.RichData.Const]] =
       self.mapZIO {
         case Data(data)       => data.toConst.map(Data(_))
         case nonData: NonData => ZIO.succeed { nonData }
