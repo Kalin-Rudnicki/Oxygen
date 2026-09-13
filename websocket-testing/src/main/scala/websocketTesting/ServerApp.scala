@@ -56,9 +56,9 @@ object ServerApp {
   private def text(value: String): WebSocketChannelEvent =
     Read(WebSocketFrame.text(value))
 
-  /** Server-side close with an explicit code. Raw `Int` on purpose: this is the wire, and the point is to emit varied codes. */
-  private def closeWith(channel: WebSocketChannel, code: Int, reason: Option[String]): Task[Unit] =
-    channel.send(Read(WebSocketFrame.Close(code, reason))) *> channel.shutdown
+  /** Server-side close with an explicit, typed status (literals are compile-time checked via `WebSocketCloseStatus(n)`). */
+  private def closeWith(channel: WebSocketChannel, status: WebSocketCloseStatus, reason: Option[String]): Task[Unit] =
+    channel.send(Read(WebSocketFrame.Close(status.code, reason))) *> channel.shutdown
 
   private def app(name: String)(handle: WebSocketChannel => Task[Unit]): WebSocketApp[Any] =
     Handler.webSocket { channel =>
@@ -95,7 +95,7 @@ object ServerApp {
           case Read(WebSocketFrame.Text(value))                =>
             count.updateAndGet(_ + 1).flatMap { n =>
               if n < 3 then channel.send(text(s"echo: $value"))
-              else channel.send(text(s"echo: $value")) *> ZIO.logInfo("ws2-quota.quota-reached -> close 4002") *> closeWith(channel, 4002, Some("quota reached"))
+              else channel.send(text(s"echo: $value")) *> ZIO.logInfo("ws2-quota.quota-reached -> close 4002") *> closeWith(channel, WebSocketCloseStatus(4002), Some("quota reached"))
             }
         }
       }
@@ -107,7 +107,7 @@ object ServerApp {
         case UserEventTriggered(UserEvent.HandshakeComplete) =>
           channel.send(text("not welcome")) *>
             ZIO.logInfo("ws3-reject.rejecting -> close 1008") *>
-            closeWith(channel, WebSocketCloseStatus.Protocol1xxx.PolicyViolation.code, Some("not allowed"))
+            closeWith(channel, WebSocketCloseStatus.Protocol1xxx.PolicyViolation, Some("not allowed"))
       }
     }
 
@@ -133,7 +133,7 @@ object ServerApp {
         case UserEventTriggered(UserEvent.HandshakeComplete) =>
           ZIO.foreachDiscard(1 to 10) { i => channel.send(text(s"burst-$i")) } *>
             ZIO.logInfo("ws6-firehose.burst-sent -> close 1000") *>
-            closeWith(channel, WebSocketCloseStatus.Protocol1xxx.NormalClosure.code, Some("burst complete"))
+            closeWith(channel, WebSocketCloseStatus.Protocol1xxx.NormalClosure, Some("burst complete"))
       }
     }
 
