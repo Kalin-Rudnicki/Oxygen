@@ -17,14 +17,15 @@ import zio.stream.*
   *   - the handler feeds every inbound message into a queue that `receive*` drain, and appends a `Closed`
   *     sentinel when the channel goes away. The sentinel is re-offered by whoever consumes it, so NO
   *     `receive` can ever block forever after the connection closes (a deadlock vector);
-  *   - `close` = `channel.shutdown` (a graceful Close-frame handshake) + await the `Unregistered`-fed promise
-  *     under a timeout. Idempotent. A scope finalizer calls it if the user didn't.
+  *   - `close` = send our own Close frame (so the code is ours, not Netty's default `1000/"Bye"`) +
+  *     `channel.shutdown` + await the `Unregistered`-fed promise under a timeout. Idempotent. A scope
+  *     finalizer calls it if the user didn't.
   */
 final class WebSocketHub[Send, Receive] private (
     channel: WebSocketChannel,
     inbound: Queue[WebSocketHub.Inbound[Receive]],
     closed: Promise[Nothing, WebSocketHub.CloseInfo],
-    closeTimeout: Duration,
+    config: WebSocketHub.Config,
 )(using sendCodec: WsCodec[Send]) {
   import WebSocketHub.*
 
@@ -60,22 +61,26 @@ final class WebSocketHub[Send, Receive] private (
       }
     }
 
+  /** The SUPER important one — the lean form: a normal closure (1000) with no reason. */
+  def close: IO[WsError, Unit] =
+    close(WebSocketCloseStatus.Protocol1xxx.Known.NormalClosure, None)
+
   /**
-    * The SUPER important one. Idempotent; bounded by `closeTimeout`.
-    *
-    * `status` is the RFC 6455 close code (NOT an HTTP status): 1000 = normal closure, 1001 = going away,
-    * 3000–3999 = IANA-registered, 4000–4999 = app-private. `channel.shutdown` alone always sends Netty's
-    * default `1000 / "Bye"`, so to control the code we send the Close frame ourselves first.
+    * Close with an explicit [[WebSocketCloseStatus]] + optional reason. Idempotent; bounded by
+    * `config.closeTimeout`. Fails with [[WsError.UnsendableCloseStatus]] for the receive-only protocol codes
+    * (1005 / 1006 / 1015) that no endpoint may put on the wire.
     */
-  def close(status: Int = 1000, reason: Option[String] = None): IO[WsError, Unit] =
+  def close(status: WebSocketCloseStatus, reason: Option[String]): IO[WsError, Unit] =
     closed.isDone.flatMap {
       case true =>
         ZIO.logInfo("hub.close : already closed")
+      case false if !status.sendable =>
+        ZIO.fail(WsError.UnsendableCloseStatus(status))
       case false =>
-        ZIO.logInfo(s"hub.close.start : send Close($status, $reason), then channel.shutdown") *>
-          channel.send(Read(WebSocketFrame.Close(status, reason))).mapError(WsError.SendFailure(_)) *>
+        ZIO.logInfo(s"hub.close.start : send Close(${status.code} = $status, $reason), then channel.shutdown") *>
+          channel.send(Read(WebSocketFrame.Close(status.code, reason))).mapError(WsError.SendFailure(_)) *>
           channel.shutdown *>
-          closed.await.timeoutFail(WsError.CloseTimeout(closeTimeout))(closeTimeout) *>
+          closed.await.timeoutFail(WsError.CloseTimeout(config.closeTimeout))(config.closeTimeout) *>
           ZIO.logInfo("hub.close.done (Unregistered observed)")
     }
 
@@ -86,8 +91,25 @@ final class WebSocketHub[Send, Receive] private (
 }
 object WebSocketHub {
 
-  /** What we learned from the peer's Close frame, if we saw one before `Unregistered`. */
-  final case class CloseInfo(status: Option[Int], reason: Option[String])
+  final case class Config(
+      handshakeTimeout: Duration,
+      closeTimeout: Duration,
+  )
+  object Config {
+    val default: Config = Config(handshakeTimeout = 5.seconds, closeTimeout = 5.seconds)
+  }
+
+  /**
+    * What we learned from the peer's Close frame, if we saw one before `Unregistered`. `status` is `None` when
+    * no Close frame arrived (TCP dropped) or the peer sent an out-of-range code; an empty reason is `None`.
+    */
+  final case class CloseInfo(
+      status: Option[WebSocketCloseStatus],
+      reason: Option[String],
+  )
+  object CloseInfo {
+    val none: CloseInfo = CloseInfo(status = None, reason = None)
+  }
 
   sealed trait Inbound[+A]
   object Inbound {
@@ -96,14 +118,22 @@ object WebSocketHub {
     final case class Closed(info: CloseInfo) extends Inbound[Nothing]
   }
 
+  private def decodeInbound[Receive](text: String)(using codec: WsCodec[Receive]): Inbound[Receive] =
+    codec.decode(text) match
+      case Right(value) => Inbound.Message(value)
+      case Left(error)  => Inbound.Failure(WsError.DecodingFailure(text, error))
+
+  private def closeInfoFrom(code: Int, reason: Option[String]): CloseInfo =
+    CloseInfo(status = WebSocketCloseStatus.fromCode(code), reason = reason.filter(_.nonEmpty))
+
   private def makeApp[Receive](
       channelPromise: Promise[Nothing, WebSocketChannel],
       ready: Promise[Nothing, Unit],
       inbound: Queue[Inbound[Receive]],
       closed: Promise[Nothing, CloseInfo],
-  )(using receiveCodec: WsCodec[Receive]): WebSocketApp[Any] =
+  )(using WsCodec[Receive]): WebSocketApp[Any] =
     Handler.webSocket { channel =>
-      Ref.make(CloseInfo(None, None)).flatMap { closeFrame =>
+      Ref.make(CloseInfo.none).flatMap { closeFrame =>
         val loop: Task[Unit] =
           for {
             _ <- ZIO.logInfo("hub.handler.start")
@@ -112,13 +142,10 @@ object WebSocketHub {
               case UserEventTriggered(UserEvent.HandshakeComplete) =>
                 ZIO.logInfo("hub.handler.handshakeComplete") *> ready.succeed(())
               case Read(WebSocketFrame.Text(text)) =>
-                receiveCodec.decode(text) match {
-                  case Right(value) => inbound.offer(Inbound.Message(value))
-                  case Left(error)  => inbound.offer(Inbound.Failure(WsError.DecodingFailure(text, error)))
-                }
-              case Read(WebSocketFrame.Close(status, reason)) =>
-                ZIO.logInfo(s"hub.handler.closeFrame : status=$status reason=$reason") *>
-                  closeFrame.set(CloseInfo(Some(status), reason))
+                inbound.offer(decodeInbound[Receive](text))
+              case Read(WebSocketFrame.Close(code, reason)) =>
+                ZIO.logInfo(s"hub.handler.closeFrame : code=$code reason=$reason") *>
+                  closeFrame.set(closeInfoFrom(code, reason))
               case ExceptionCaught(cause) =>
                 ZIO.logError(s"hub.handler.exceptionCaught : ${cause.getMessage}") *>
                   inbound.offer(Inbound.Failure(WsError.ExceptionCaught(cause)))
@@ -140,8 +167,7 @@ object WebSocketHub {
 
   def connect[Send, Receive](
       url: String,
-      handshakeTimeout: Duration = 5.seconds,
-      closeTimeout: Duration = 5.seconds,
+      config: Config,
   )(using WsCodec[Send], WsCodec[Receive]): ZIO[Client & Scope, WsError, WebSocketHub[Send, Receive]] =
     for {
       channelPromise <- Promise.make[Nothing, WebSocketChannel]
@@ -151,14 +177,14 @@ object WebSocketHub {
       _ <- ZIO.logInfo(s"hub.connect : $url")
       resp <- makeApp(channelPromise, ready, inbound, closed).connect(url).mapError(WsError.ConnectFailure(_))
       _ <- ZIO.logInfo(s"hub.connect.response : ${resp.status}")
-      channel <- channelPromise.await.timeoutFail(WsError.HandshakeTimeout(handshakeTimeout))(handshakeTimeout)
-      _ <- ready.await.timeoutFail(WsError.HandshakeTimeout(handshakeTimeout))(handshakeTimeout)
-      hub = new WebSocketHub[Send, Receive](channel, inbound, closed, closeTimeout)
+      channel <- channelPromise.await.timeoutFail(WsError.HandshakeTimeout(config.handshakeTimeout))(config.handshakeTimeout)
+      _ <- ready.await.timeoutFail(WsError.HandshakeTimeout(config.handshakeTimeout))(config.handshakeTimeout)
+      hub = new WebSocketHub[Send, Receive](channel, inbound, closed, config)
       // Safety net: closing the scope closes the connection even if the caller never called `close`.
       // Registered AFTER `connect`'s own finalizer, so it runs BEFORE zio-http tears the channel down.
       _ <- ZIO.addFinalizer {
         ZIO.logInfo("hub.finalizer.start") *>
-          hub.close().catchAll { e => ZIO.logError(s"hub.finalizer.close failed : ${e.getMessage}") } *>
+          hub.close.catchAll { e => ZIO.logError(s"hub.finalizer.close failed : ${e.getMessage}") } *>
           ZIO.logInfo("hub.finalizer.end")
       }
       _ <- ZIO.logInfo("hub.connect.ready")

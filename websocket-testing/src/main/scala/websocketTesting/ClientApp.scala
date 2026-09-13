@@ -29,7 +29,7 @@ final case class ClientApp() extends CliApp[Any, Any] derives CompiledCliApp.Der
       count: Int,
       closeBy: String,
       skipClose: Boolean,
-      closeStatus: Int,
+      closeStatus: WebSocketCloseStatus,
       closeReason: Option[String],
   ): IO[WsError, Unit] =
     for {
@@ -50,7 +50,7 @@ final case class ClientApp() extends CliApp[Any, Any] derives CompiledCliApp.Der
         case _ if skipClose =>
           ZIO.logInfo("hub.client : --skip-close → NOT calling close; relying on the scope finalizer")
         case _ =>
-          ZIO.logInfo(s"hub.client.close($closeStatus, $closeReason) (CLIENT terminates)") *>
+          ZIO.logInfo(s"hub.client.close(${closeStatus.code} = $closeStatus, $closeReason) (CLIENT terminates)") *>
             hub.close(closeStatus, closeReason)
       }
     } yield ()
@@ -65,8 +65,9 @@ final case class ClientApp() extends CliApp[Any, Any] derives CompiledCliApp.Der
       timeoutSeconds: Int,
   ): ZIO[Client & Scope, WsError, Unit] =
     for {
-      hub <- WebSocketHub.connect[String, String](url)
-      outcome <- hubScript(hub, count, closeBy, skipClose, closeStatus, closeReason).timeout(timeoutSeconds.seconds)
+      status <- ZIO.fromOption(WebSocketCloseStatus.fromCode(closeStatus)).orElseFail(WsError.InvalidCloseCode(closeStatus))
+      hub <- WebSocketHub.connect[String, String](url, WebSocketHub.Config.default)
+      outcome <- hubScript(hub, count, closeBy, skipClose, status, closeReason).timeout(timeoutSeconds.seconds)
       _ <- outcome match {
         case Some(_) => ZIO.logInfo("hub.client.script.done")
         case None    => ZIO.logError(s"hub.client.script.TIMEOUT after ${timeoutSeconds}s — POSSIBLE DEADLOCK")

@@ -38,4 +38,12 @@ object WsError {
     override def errorMessage: Text = Text.fromString(s"websocket did not close within $after")
   }
 
+  final case class UnsendableCloseStatus(status: WebSocketCloseStatus) extends WsError {
+    override def errorMessage: Text = Text.fromString(s"close code ${status.code} ($status) is receive-only and must never be sent by an endpoint")
+  }
+
+  final case class InvalidCloseCode(code: Int) extends WsError {
+    override def errorMessage: Text = Text.fromString(s"$code is not a valid websocket close code (1000–4999)")
+  }
+
 }
