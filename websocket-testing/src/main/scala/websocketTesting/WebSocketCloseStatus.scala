@@ -18,7 +18,10 @@ import scala.quoted.*
   * `Protocol1xxx` has assigned values, so only it splits into `Known` / `Other`.
   */
 sealed trait WebSocketCloseStatus {
-  def code: Int
+  val category: WebSocketCloseStatus.Category
+  val suffix: WebSocketCloseStatus.Suffix
+  final def pair: WebSocketCloseStatus.Pair = WebSocketCloseStatus.Pair(category, suffix)
+  final def code: Int = category.minInclusive + suffix.unwrap
 
   /** Some protocol codes are reserved for the *receiving* side to report (no frame ever carries them). */
   def sendable: Boolean
