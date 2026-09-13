@@ -42,8 +42,8 @@ object WsError {
     override def errorMessage: Text = Text.fromString(s"close code ${status.code} ($status) is receive-only and must never be sent by an endpoint")
   }
 
-  final case class UnsupportedBinaryFrame(bytes: Int, isFinal: Boolean) extends WsError {
-    override def errorMessage: Text = Text.fromString(s"received a binary frame ($bytes bytes, isFinal=$isFinal) but the hub's codec is text-only")
+  final case class UnsupportedBinaryMessage(bytes: Int) extends WsError {
+    override def errorMessage: Text = Text.fromString(s"received a binary message ($bytes bytes) but the hub's codec is text-only")
   }
 
   case object UnexpectedContinuation extends WsError {

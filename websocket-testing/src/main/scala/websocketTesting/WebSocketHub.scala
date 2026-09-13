@@ -1,9 +1,9 @@
 package websocketTesting
 
-import java.nio.charset.StandardCharsets
+import websocketTesting.WebSocketEvent.RichData
 import zio.*
 import zio.http.*
-import zio.http.ChannelEvent.{ExceptionCaught, Read, Registered, Unregistered, UserEvent, UserEventTriggered}
+import zio.http.ChannelEvent.Read
 import zio.stream.*
 
 /**
@@ -12,8 +12,8 @@ import zio.stream.*
   *
   * How the escape works — deliberately different from the old `RawWebSocket_Legacy` attempt:
   *   - the handler hands the live [[WebSocketChannel]] out through a Promise, then keeps itself alive by
-  *     running `channel.receiveAll` as its main loop. That loop ends by itself on `Unregistered`, so nothing
-  *     is ever parked on a "done" promise and nothing needs interrupting in a particular order;
+  *     draining [[WebSocketEvent.events]] (the stream form of `receiveAll`). That stream ends by itself on
+  *     `Unregistered`, so nothing is ever parked on a "done" promise and nothing needs interrupting in order;
   *   - `send*` write straight to the channel (safe from any fiber);
   *   - the handler feeds every inbound message into a queue that `receive*` drain, and appends a `Closed`
   *     sentinel when the channel goes away. The sentinel is re-offered by whoever consumes it, so NO
@@ -22,9 +22,8 @@ import zio.stream.*
   *     `channel.shutdown` + await the `Unregistered`-fed promise under a timeout. Idempotent. A scope
   *     finalizer calls it if the user didn't.
   *
-  * The handler matches EVERY `ChannelEvent` and `WebSocketFrame` case explicitly (no catch-all), so a new
-  * case in zio-http is a compile error here, not a silently dropped event. Fragmented text messages (a
-  * non-final `Text` followed by `Continuation`s) are reassembled; binary is a typed failure (text-only codec).
+  * Frame-level concerns — fragment reassembly, close-code decoding, the event taxonomy — live in
+  * [[WebSocketEvent]]; the hub consumes whole messages and matches every event case explicitly.
   */
 final class WebSocketHub[Send, Receive] private (
     channel: WebSocketChannel,
@@ -85,7 +84,8 @@ final class WebSocketHub[Send, Receive] private (
       case false =>
         closeRequested.set(true) *>
           ZIO.logInfo(s"hub.close.start : send Close(${status.code} = $status, $reason), then channel.shutdown") *>
-          channel.send(Read(WebSocketFrame.Close(status.code, reason))).mapError(WsError.SendFailure(_)) *>
+          // best-effort: if the channel is already gone the frame can't be sent, but shutdown + awaiting `closed` still ends things correctly
+          channel.send(Read(WebSocketFrame.Close(status.code, reason))).catchAll { e => ZIO.logWarning(s"hub.close : Close frame not sent (channel already gone?) : ${e.getMessage}") } *>
           channel.shutdown *>
           closed.await.timeoutFail(WsError.CloseTimeout(config.closeTimeout))(config.closeTimeout) *>
           ZIO.logInfo("hub.close.done (Unregistered observed)")
@@ -127,60 +127,35 @@ object WebSocketHub {
     final case class Closed(info: CloseInfo) extends Inbound[Nothing]
   }
 
-  /** Fragmented-message state: a non-final `Text`/`Binary` opens one; `Continuation`s extend it until `isFinal`. */
-  private enum Fragments {
-    case Idle
-    case Text(buffer: Chunk[Byte])
-    case Binary // already reported as unsupported; continuations are swallowed until the final one
-  }
-
-  private def utf8Bytes(text: String): Chunk[Byte] = Chunk.fromArray(text.getBytes(StandardCharsets.UTF_8))
-  private def utf8String(bytes: Chunk[Byte]): String = new String(bytes.toArray, StandardCharsets.UTF_8)
-
   private def decodeInbound[Receive](text: String)(using codec: WsCodec[Receive]): Inbound[Receive] =
     codec.decode(text) match
       case Right(value) => Inbound.Message(value)
       case Left(error)  => Inbound.Failure(WsError.DecodingFailure(text, error))
-
-  private def closeInfoFrom(code: Int, reason: Option[String]): CloseInfo =
-    CloseInfo(status = WebSocketCloseStatus.fromCode(code), reason = reason.filter(_.nonEmpty))
 
   /** No Close frame from the peer and we didn't ask to close → the peer vanished: report 1006. */
   private def finalCloseInfo(frame: CloseInfo, closeWasRequested: Boolean): CloseInfo =
     if frame.status.isEmpty && !closeWasRequested then frame.copy(status = Some(WebSocketCloseStatus.Protocol1xxx.AbnormalClosure))
     else frame
 
-  /** Every `WebSocketFrame` case, explicitly. */
-  private def handleFrame[Receive](
-      frame: WebSocketFrame,
+  /** Every [[WebSocketEvent]] case, explicitly — whole messages only; the frame-level work is done upstream. */
+  private def onEvent[Receive](
+      event: WebSocketEvent[RichData.Const],
+      ready: Promise[Nothing, Unit],
       inbound: Queue[Inbound[Receive]],
       closeFrame: Ref[CloseInfo],
-      fragments: Ref[Fragments],
   )(using WsCodec[Receive]): UIO[Unit] =
-    // type patterns, not extractors: Text/Binary/Continuation have custom `unapply`s returning Option, which the
-    // exhaustivity checker treats as refutable — only a type test lets the compiler prove every case is covered
-    frame match
-      case text: WebSocketFrame.Text if text.isFinal =>
-        inbound.offer(decodeInbound[Receive](text.text)).unit
-      case text: WebSocketFrame.Text =>
-        ZIO.logDebug("hub.handler.fragment.start (text)") *> fragments.set(Fragments.Text(utf8Bytes(text.text)))
-      case continuation: WebSocketFrame.Continuation =>
-        fragments.get.flatMap {
-          case Fragments.Text(acc) if continuation.isFinal => fragments.set(Fragments.Idle) *> inbound.offer(decodeInbound[Receive](utf8String(acc ++ continuation.buffer))).unit
-          case Fragments.Text(acc)                         => fragments.set(Fragments.Text(acc ++ continuation.buffer))
-          case Fragments.Binary if continuation.isFinal    => fragments.set(Fragments.Idle)
-          case Fragments.Binary                            => ZIO.unit
-          case Fragments.Idle                              => inbound.offer(Inbound.Failure(WsError.UnexpectedContinuation)).unit
-        }
-      case binary: WebSocketFrame.Binary =>
-        fragments.set(if binary.isFinal then Fragments.Idle else Fragments.Binary) *>
-          inbound.offer(Inbound.Failure(WsError.UnsupportedBinaryFrame(binary.bytes.length, binary.isFinal))).unit
-      case WebSocketFrame.Ping =>
-        ZIO.logDebug("hub.handler.ping (Netty replies with Pong itself)")
-      case WebSocketFrame.Pong =>
-        ZIO.logDebug("hub.handler.pong")
-      case WebSocketFrame.Close(code, reason) =>
-        ZIO.logInfo(s"hub.handler.closeFrame : code=$code reason=$reason") *> closeFrame.set(closeInfoFrom(code, reason))
+    event match
+      case WebSocketEvent.Registered                        => ZIO.logDebug("hub.handler.registered")
+      case WebSocketEvent.HandshakeComplete                 => ZIO.logInfo("hub.handler.handshakeComplete") *> ready.succeed(()).unit
+      case WebSocketEvent.HandshakeTimeout                  => ZIO.logError("hub.handler.handshakeTimeout (connect will fail via HandshakeTimeout)")
+      case WebSocketEvent.Ping                              => ZIO.logDebug("hub.handler.ping (Netty replies with Pong itself)")
+      case WebSocketEvent.Pong                              => ZIO.logDebug("hub.handler.pong")
+      case WebSocketEvent.Close(status, reason)             => ZIO.logInfo(s"hub.handler.closeFrame : status=$status reason=$reason") *> closeFrame.set(CloseInfo(Some(status), reason))
+      case WebSocketEvent.ExceptionCaught(error: WsError)   => ZIO.logError(s"hub.handler.protocolViolation : ${error.getMessage}") *> inbound.offer(Inbound.Failure(error)).unit
+      case WebSocketEvent.ExceptionCaught(cause)            => ZIO.logError(s"hub.handler.exceptionCaught : ${cause.getMessage}") *> inbound.offer(Inbound.Failure(WsError.ExceptionCaught(cause))).unit
+      case WebSocketEvent.Unregistered                      => ZIO.logInfo("hub.handler.unregistered")
+      case WebSocketEvent.Data(RichData.ConstText(text))    => inbound.offer(decodeInbound[Receive](text)).unit
+      case WebSocketEvent.Data(RichData.ConstBinary(bytes)) => inbound.offer(Inbound.Failure(WsError.UnsupportedBinaryMessage(bytes.length))).unit
 
   private def makeApp[Receive](
       channelPromise: Promise[Nothing, WebSocketChannel],
@@ -190,21 +165,11 @@ object WebSocketHub {
       closeRequested: Ref[Boolean],
   )(using WsCodec[Receive]): WebSocketApp[Any] =
     Handler.webSocket { channel =>
-      (Ref.make(CloseInfo.none) <*> Ref.make[Fragments](Fragments.Idle)).flatMap { (closeFrame, fragments) =>
+      Ref.make(CloseInfo.none).flatMap { closeFrame =>
         val loop: Task[Unit] =
-          for {
-            _ <- ZIO.logInfo("hub.handler.start")
-            _ <- channelPromise.succeed(channel) // ESCAPE: hand the channel out to the hub
-            // every ChannelEvent case, explicitly — `receiveAll` returns by itself on Unregistered / ExceptionCaught
-            _ <- channel.receiveAll {
-              case Registered                                      => ZIO.logDebug("hub.handler.registered")
-              case UserEventTriggered(UserEvent.HandshakeComplete) => ZIO.logInfo("hub.handler.handshakeComplete") *> ready.succeed(())
-              case UserEventTriggered(UserEvent.HandshakeTimeout)  => ZIO.logError("hub.handler.handshakeTimeout (connect will fail via HandshakeTimeout)")
-              case Read(frame)                                     => handleFrame[Receive](frame, inbound, closeFrame, fragments)
-              case ExceptionCaught(cause) => ZIO.logError(s"hub.handler.exceptionCaught : ${cause.getMessage}") *> inbound.offer(Inbound.Failure(WsError.ExceptionCaught(cause)))
-              case Unregistered           => ZIO.logInfo("hub.handler.unregistered")
-            }
-          } yield ()
+          ZIO.logInfo("hub.handler.start") *>
+            channelPromise.succeed(channel) *> // ESCAPE: hand the channel out to the hub
+            WebSocketEvent.events(channel).runForeach { event => onEvent[Receive](event, ready, inbound, closeFrame) }
 
         // `ensuring` so the hub is told the connection is over on EVERY exit path (normal, failure, or
         // interruption when the enclosing scope closes) — otherwise `close`/`receive*` could wait forever.

@@ -2,7 +2,7 @@ package websocketTesting
 
 import java.nio.charset.StandardCharsets
 import zio.*
-import zio.http.{ChannelEvent, WebSocketChannelEvent, WebSocketFrame}
+import zio.http.{ChannelEvent, WebSocketChannel, WebSocketChannelEvent, WebSocketFrame}
 import zio.http.ChannelEvent.UserEvent
 import zio.stream.*
 
@@ -124,19 +124,25 @@ object WebSocketEvent {
     }
 
     /**
-      * A fragmented text message, delivered as its parts arrive. Backed by a queue that `convert2` feeds;
-      * `None` marks the end of the message. Consume-once: the parts are taken from the queue.
+      * A fragmented text message, delivered as its parts arrive. Backed by a queue of the raw BYTES that
+      * `convert2` feeds (`None` marks the end): a text fragment need not end on a UTF-8 boundary — only the
+      * whole message must be valid UTF-8 — so `toConst` decodes once, and `stream` decodes through a
+      * stateful decoder that carries split characters across parts. Consume-once: the parts are taken.
       */
     final class TextStream private[WebSocketEvent] (
-        queue: Queue[Option[String]],
+        queue: Queue[Option[Chunk[Byte]]],
         // TODO (KR) : mutex / consume-once guard
     ) extends RichData.Stream {
 
-      def stream: UStream[String] =
+      private def bytes: UStream[Chunk[Byte]] =
         ZStream.repeatZIOOption { queue.take.flatMap { ZIO.fromOption(_) } }
 
+      // malformed UTF-8 in a text message is a protocol violation (1007); surfacing it as a typed failure is a follow-up
+      def stream: UStream[String] =
+        bytes.flattenChunks.via(ZPipeline.utf8Decode).orDie
+
       override def toConst: UIO[RichData.ConstText] =
-        stream.runCollect.map { parts => RichData.ConstText(parts.mkString) }
+        bytes.runCollect.map { parts => RichData.ConstText(new String(parts.flatten.toArray, StandardCharsets.UTF_8)) }
 
     }
 
@@ -155,6 +161,24 @@ object WebSocketEvent {
     }
 
   }
+
+  //////////////////////////////////////////////////////////////////////////////////////////////////////
+  //      From a channel
+  //////////////////////////////////////////////////////////////////////////////////////////////////////
+
+  /** The transport's terminal events — the same two that end zio-http's own `receiveAll`. */
+  private def isTerminal(event: WebSocketChannelEvent): Boolean =
+    event match
+      case ChannelEvent.Unregistered | ChannelEvent.ExceptionCaught(_)                         => true
+      case ChannelEvent.Registered | ChannelEvent.Read(_) | ChannelEvent.UserEventTriggered(_) => false
+
+  /** The channel's events as a stream, ending (inclusive) at the transport's terminal event — the stream form of `receiveAll`. */
+  def rawEvents(channel: WebSocketChannel): ZStream[Any, Throwable, WebSocketChannelEvent] =
+    ZStream.repeatZIO(channel.receive).takeUntil(isTerminal)
+
+  /** The channel's events as typed, reassembled, collected messages: `rawEvents.convert1.convert2.convert3`. */
+  def events(channel: WebSocketChannel): ZStream[Any, Throwable, WebSocketEvent[RichData.Const]] =
+    rawEvents(channel).convert1.convert2.convert3
 
   //////////////////////////////////////////////////////////////////////////////////////////////////////
   //      Transforms
@@ -199,7 +223,7 @@ object WebSocketEvent {
   /** The fragmented message currently in progress, if any. */
   private enum Open {
     case Idle
-    case Text(queue: Queue[Option[String]])
+    case Text(queue: Queue[Option[Chunk[Byte]]])
     case Binary(queue: Queue[Option[Chunk[Byte]]])
   }
 
@@ -229,7 +253,9 @@ object WebSocketEvent {
     }
 
   private def openText(first: String): UIO[(Open, RichData.Stream)] =
-    Queue.unbounded[Option[String]].flatMap { queue => queue.offer(Some(first)).as((Open.Text(queue), new RichData.TextStream(queue))) }
+    Queue.unbounded[Option[Chunk[Byte]]].flatMap { queue =>
+      queue.offer(Some(Chunk.fromArray(first.getBytes(StandardCharsets.UTF_8)))).as((Open.Text(queue), new RichData.TextStream(queue)))
+    }
 
   private def openBinary(first: Chunk[Byte]): UIO[(Open, RichData.Stream)] =
     Queue.unbounded[Option[Chunk[Byte]]].flatMap { queue => queue.offer(Some(first)).as((Open.Binary(queue), new RichData.BinaryStream(queue))) }
@@ -237,13 +263,12 @@ object WebSocketEvent {
   /** Continuations feed the open message and emit nothing downstream; the final one ends it. Without an open message they are a protocol violation. */
   private def onContinuation(open: Ref[Open], bytes: Chunk[Byte], isFinal: Boolean): UIO[Chunk[WebSocketEvent[RichData]]] =
     open.get.flatMap {
-      // a text fragment need not end on a UTF-8 boundary (only the whole message must be valid UTF-8): decoding per chunk can split a multi-byte char
-      case Open.Text(queue)   => queue.offer(Some(new String(bytes.toArray, StandardCharsets.UTF_8))) *> endIfFinal(open, queue, isFinal).as(Chunk.empty)
+      case Open.Text(queue)   => queue.offer(Some(bytes)) *> endIfFinal(open, queue, isFinal).as(Chunk.empty)
       case Open.Binary(queue) => queue.offer(Some(bytes)) *> endIfFinal(open, queue, isFinal).as(Chunk.empty)
       case Open.Idle          => ZIO.succeed(Chunk.single(ExceptionCaught(WsError.UnexpectedContinuation)))
     }
 
-  private def endIfFinal[A](open: Ref[Open], queue: Queue[Option[A]], isFinal: Boolean): UIO[Unit] =
+  private def endIfFinal(open: Ref[Open], queue: Queue[Option[Chunk[Byte]]], isFinal: Boolean): UIO[Unit] =
     ZIO.when(isFinal) { queue.offer(None) *> open.set(Open.Idle) }.unit
 
   /** Ends whatever message is open (if any) by signalling its stream's end, and resets the state. */
@@ -256,9 +281,16 @@ object WebSocketEvent {
 
   // =====| convert3 : collect streams into consts |=====
 
+  /**
+    * MUST be concurrent (`mapZIOPar`, which preserves order), never `mapZIO`: `convert2` emits a `Stream`
+    * message as soon as its first fragment arrives, and that stream only ends when `convert2` sees the final
+    * continuation — a LATER upstream element. A sequential stage blocking in `toConst` would never let the
+    * puller reach it: deadlock (observed on the fragmented `firehose` message). A stream-tier consumer has to
+    * run alongside the puller; parallelism 2 is enough because at most one fragmented message is open at a time.
+    */
   extension [R, E](self: ZStream[R, E, WebSocketEvent[WebSocketEvent.RichData]])
     def convert3: ZStream[R, E, WebSocketEvent[WebSocketEvent.RichData.Const]] =
-      self.mapZIO {
+      self.mapZIOPar(2) {
         case Data(data)       => data.toConst.map(Data(_))
         case nonData: NonData => ZIO.succeed { nonData }
       }
