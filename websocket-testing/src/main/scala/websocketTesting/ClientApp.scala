@@ -10,8 +10,11 @@ import zio.http.ChannelEvent.{ExceptionCaught, Read, Unregistered, UserEvent, Us
   * `client` sub-app (`@execute`): connects to the server, sends `--count` messages, then terminates the
   * connection from whichever side `--close-by` names (`client` | `server`), and exits cleanly.
   *
-  * STEP 1 — the "contained" pattern: everything happens INSIDE `Handler.webSocket { channel => … }`.
-  * The hub that lets send/receive escape the handler comes next, on top of this.
+  * Two modes, kept side by side on purpose:
+  *   - `--mode hub` (default): STEP 2 — the [[WebSocketHub]] "escape the handler" shape; exercises all six
+  *     hub methods. `--skip-close` deliberately never calls `close`, to probe the scope-finalizer path.
+  *   - `--mode contained`: STEP 1 — everything inside `Handler.webSocket { channel => … }`. Known-good
+  *     baseline, kept as the regression reference.
   *
   * Every wait has a timeout. A hang here is the finalizer-deadlock hazard this ticket exists to solve, and
   * a timeout turns it into a logged finding instead of a wedged JVM. The client is wrapped in its OWN
@@ -19,8 +22,47 @@ import zio.http.ChannelEvent.{ExceptionCaught, Read, Unregistered, UserEvent, Us
   */
 final case class ClientApp() extends CliApp[Any, Any] derives CompiledCliApp.DeriveSubApp {
 
+  // ── STEP 2: hub mode ─────────────────────────────────────────────────────────────────────────────────
+
+  private def hubScript(hub: WebSocketHub[String, String], count: Int, closeBy: String, skipClose: Boolean): IO[WsError, Unit] =
+    for {
+      greeting <- hub.receive1
+      _ <- ZIO.logInfo(s"hub.client.receive1 (greeting) : $greeting")
+      msgs = (1 to count).map { i => s"msg-$i" }
+      _ <- ZIO.logInfo(s"hub.client.sendAll : ${msgs.mkString(", ")}")
+      _ <- hub.sendAll(msgs)
+      echoes <- hub.receiveN(count)
+      _ <- ZIO.logInfo(s"hub.client.receiveN($count) : ${echoes.mkString(", ")}")
+      _ <- closeBy match {
+        case "server" =>
+          ZIO.logInfo("hub.client.send : end (asking SERVER to terminate)") *>
+            hub.send("end") *>
+            ZIO.logInfo("hub.client.receiveStream (should end by itself when the server closes)") *>
+            hub.receiveStream.runForeach { m => ZIO.logInfo(s"hub.client.stream.received : $m") } *>
+            ZIO.logInfo("hub.client.receiveStream.ended")
+        case _ if skipClose =>
+          ZIO.logInfo("hub.client : --skip-close → NOT calling close; relying on the scope finalizer")
+        case _ =>
+          ZIO.logInfo("hub.client.close (CLIENT terminates)") *>
+            hub.close
+      }
+    } yield ()
+
+  private def hubRun(url: String, count: Int, closeBy: String, skipClose: Boolean, timeoutSeconds: Int): ZIO[Client & Scope, WsError, Unit] =
+    for {
+      hub <- WebSocketHub.connect[String, String](url)
+      outcome <- hubScript(hub, count, closeBy, skipClose).timeout(timeoutSeconds.seconds)
+      _ <- outcome match {
+        case Some(_) => ZIO.logInfo("hub.client.script.done")
+        case None    => ZIO.logError(s"hub.client.script.TIMEOUT after ${timeoutSeconds}s — POSSIBLE DEADLOCK")
+      }
+      _ <- ZIO.logInfo("hub.client.scope.closing")
+    } yield ()
+
+  // ── STEP 1: contained mode (baseline) ────────────────────────────────────────────────────────────────
+
   /** The scripted conversation, run as a child fiber of the handler once the handshake is complete. */
-  private def script(channel: WebSocketChannel, ready: Promise[Nothing, Unit], count: Int, closeBy: String): Task[Unit] =
+  private def containedScript(channel: WebSocketChannel, ready: Promise[Nothing, Unit], count: Int, closeBy: String): Task[Unit] =
     for {
       _ <- ready.await.timeoutFail(new RuntimeException("timed out waiting for handshake"))(5.seconds)
       _ <- ZIO.foreachDiscard(1 to count) { i =>
@@ -38,12 +80,12 @@ final case class ClientApp() extends CliApp[Any, Any] derives CompiledCliApp.Der
       }
     } yield ()
 
-  private def app(done: Promise[Nothing, Unit], count: Int, closeBy: String): WebSocketApp[Any] =
+  private def containedApp(done: Promise[Nothing, Unit], count: Int, closeBy: String): WebSocketApp[Any] =
     Handler.webSocket { channel =>
       for {
         _ <- ZIO.logInfo("client.channel.start")
         ready <- Promise.make[Nothing, Unit]
-        scriptFiber <- script(channel, ready, count, closeBy).fork
+        scriptFiber <- containedScript(channel, ready, count, closeBy).fork
         // `receiveAll` is the main loop: it returns once the channel is Unregistered (or an exception is caught)
         _ <- channel.receiveAll {
           case UserEventTriggered(UserEvent.HandshakeComplete) =>
@@ -71,29 +113,39 @@ final case class ClientApp() extends CliApp[Any, Any] derives CompiledCliApp.Der
       } yield ()
     }.withConfig(WebSocketConfig.default.forwardCloseFrames(true).forwardPongFrames(true))
 
+  private def containedRun(url: String, count: Int, closeBy: String, timeoutSeconds: Int): ZIO[Client & Scope, Throwable, Unit] =
+    for {
+      done <- Promise.make[Nothing, Unit]
+      _ <- ZIO.addFinalizer(ZIO.logInfo("client.scope.finalizer (channel teardown)"))
+      resp <- containedApp(done, count, closeBy).connect(url)
+      _ <- ZIO.logInfo(s"client.connected : ${resp.status}")
+      finished <- done.await.timeout(timeoutSeconds.seconds)
+      _ <- finished match {
+        case Some(_) => ZIO.logInfo("client.handler.done")
+        case None    => ZIO.logError(s"client.handler.TIMEOUT after ${timeoutSeconds}s — POSSIBLE DEADLOCK")
+      }
+      _ <- ZIO.logInfo("client.scope.closing")
+    } yield ()
+
+  // ── entry ────────────────────────────────────────────────────────────────────────────────────────────
+
   @execute
   def run(
       @named url: String = "ws://localhost:7000/ws",
+      @named mode: String = "hub",
       @named count: Int = 3,
       @named closeBy: String = "client",
+      @flag @longName("skip-close") skipClose: Boolean = false,
       @named timeoutSeconds: Int = 15,
   ): Effect =
     for {
-      _ <- ZIO.logInfo(s"client.start url=$url count=$count closeBy=$closeBy")
+      _ <- ZIO.logInfo(s"client.start url=$url mode=$mode count=$count closeBy=$closeBy skipClose=$skipClose")
       _ <- ZIO
         .scoped {
-          for {
-            done <- Promise.make[Nothing, Unit]
-            _ <- ZIO.addFinalizer(ZIO.logInfo("client.scope.finalizer (channel teardown)"))
-            resp <- app(done, count, closeBy).connect(url)
-            _ <- ZIO.logInfo(s"client.connected : ${resp.status}")
-            finished <- done.await.timeout(timeoutSeconds.seconds)
-            _ <- finished match {
-              case Some(_) => ZIO.logInfo("client.handler.done")
-              case None    => ZIO.logError(s"client.handler.TIMEOUT after ${timeoutSeconds}s — POSSIBLE DEADLOCK")
-            }
-            _ <- ZIO.logInfo("client.scope.closing")
-          } yield ()
+          mode match {
+            case "contained" => containedRun(url, count, closeBy, timeoutSeconds)
+            case _           => hubRun(url, count, closeBy, skipClose, timeoutSeconds)
+          }
         }
         .provide(Client.default)
       _ <- ZIO.logInfo("client.scope.closed (Client torn down)")
