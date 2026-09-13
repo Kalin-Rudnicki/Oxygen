@@ -6,33 +6,88 @@ import zio.http.{ChannelEvent, WebSocketChannelEvent, WebSocketFrame}
 import zio.http.ChannelEvent.UserEvent
 import zio.stream.*
 
+/**
+  * A typed mirror of zio-http's `WebSocketChannelEvent`, with the data payload lifted into a type parameter so
+  * the same event ADT can carry raw frames ([[TmpEvent.RawData]]), whole messages ([[TmpEvent.RichData]]) or
+  * collected messages ([[TmpEvent.RichData.Const]]) as it moves through `convert1` / `convert2` / `convert3`.
+  *
+  * The lifecycle events come from TWO layers, interleaved — Netty's channel lifecycle and the WebSocket
+  * protocol's — which is why there are four bookends rather than two. Observed order, on every connection:
+  *
+  * {{{
+  *   Registered → HandshakeComplete → …Data / Ping / Pong… → [Close] → Unregistered
+  *      ▲              ▲                                        ▲            ▲
+  *    Netty         protocol                                protocol       Netty
+  *   "wired"         "open"                                "goodbye"       "gone"
+  * }}}
+  *
+  *   - `Registered` ↔ `Unregistered` bookend the TRANSPORT (the Netty channel). `Registered` = the handler is
+  *     attached and TCP is up, but the connection is still plain HTTP — no frames yet. `Unregistered` = the
+  *     channel is gone: the ONE authoritative "it's over", fired exactly once however the connection ended
+  *     (graceful close by either side, our own shutdown, a reset, a dead peer, an exception). Carries no reason.
+  *   - `HandshakeComplete` ↔ `Close` bookend the PROTOCOL conversation. `HandshakeComplete` = the HTTP Upgrade
+  *     finished (101 Switching Protocols exchanged); frames may flow — gate sends on THIS, not on `Registered`.
+  *     `Close` = the peer sent a Close control frame: the START of the closing handshake (code + reason), not
+  *     the end of the connection — TCP is still open when it arrives, and `Unregistered` still follows. It is
+  *     OPTIONAL: only the receiving side sees it (the side that shut down closed TCP first), a dead peer never
+  *     sends one (hence the synthesized 1006 `AbnormalClosure`), and it is only forwarded with `forwardCloseFrames`.
+  *   - `ExceptionCaught` sits in between as "something broke"; `Unregistered` still follows it.
+  *   - `HandshakeTimeout` is `HandshakeComplete`'s failure sibling: the Upgrade never finished in time.
+  */
 sealed trait TmpEvent[+A]
 object TmpEvent {
 
+  /** Every event that carries no payload — the lifecycle and control events. `TmpEvent[Nothing]`, so it fits any data tier. */
   sealed trait NonData extends TmpEvent[Nothing]
   // TODO (KR) : add other levels of nesting for "tiers of likelihood you care"
 
+  /** Netty: handler attached, TCP up, still plain HTTP — frames can't flow yet. Opens the transport. */
   case object Registered extends TmpEvent.NonData
+
+  /** Protocol: the HTTP Upgrade finished (101 Switching Protocols) — frames may flow from here; gate sends on this. */
   case object HandshakeComplete extends TmpEvent.NonData
+
+  /** Protocol: the Upgrade never completed in time; the connect fails. */
   case object HandshakeTimeout extends TmpEvent.NonData
+
+  /** A payload event; `A` is the data tier (raw frame → whole message → collected message). */
   final case class Data[+A](value: A) extends TmpEvent[A]
+
+  /** Control frame from the peer — rarely seen by the app: Netty answers pings itself and does not forward them. */
   case object Ping extends TmpEvent.NonData
+
+  /** Control frame from the peer, forwarded only with `forwardPongFrames`. */
   case object Pong extends TmpEvent.NonData
+
+  /** Protocol: the peer sent a Close frame — the START of the closing handshake (code + reason); TCP is still open. Absent when the peer just vanished. */
   final case class Close(status: WebSocketCloseStatus, reason: Option[String]) extends TmpEvent.NonData
+
+  /** Netty reported a failure on the channel; `Unregistered` still follows. */
   final case class ExceptionCaught(cause: Throwable) extends TmpEvent.NonData
+
+  /** Netty: the channel is gone — the ONE authoritative, always-fired "it's over". Closes the transport. */
   case object Unregistered extends TmpEvent.NonData
 
   //////////////////////////////////////////////////////////////////////////////////////////////////////
   //      Data Types
   //////////////////////////////////////////////////////////////////////////////////////////////////////
 
+  /** Tier 1: a single frame exactly as it came off the wire, `isFinal` included — one message may span several. */
   sealed trait RawData
   object RawData {
+
+    /** A text frame: a whole message if `isFinal`, else the first fragment of one. */
     final case class Text(text: String, isFinal: Boolean) extends RawData
+
+    /** A binary frame: a whole message if `isFinal`, else the first fragment of one. */
     final case class Binary(bytes: Chunk[Byte], isFinal: Boolean) extends RawData
+
+    /** A further fragment of the message opened by a non-final `Text`/`Binary`; the `isFinal` one completes it. */
     final case class Continuation(bytes: Chunk[Byte], isFinal: Boolean) extends RawData
+
   }
 
+  /** Tier 2: a whole message — either already complete (`Const`) or still arriving (`Stream`). */
   sealed trait RichData {
 
     def toConst: UIO[RichData.Const]
@@ -40,13 +95,18 @@ object TmpEvent {
   }
   object RichData {
 
+    /** A complete message, every byte in hand. */
     sealed trait Const extends RichData
+
+    /** A fragmented message still arriving, readable as its parts land; `toConst` waits for the rest. */
     sealed trait Stream extends RichData
 
+    /** A complete text message. */
     final case class ConstText(text: String) extends RichData.Const {
       override def toConst: UIO[RichData.ConstText] = ZIO.succeed { this }
     }
 
+    /** A complete binary message. */
     final case class ConstBinary(bytes: Chunk[Byte]) extends RichData.Const {
       override def toConst: UIO[RichData.ConstBinary] = ZIO.succeed { this }
     }
@@ -57,7 +117,7 @@ object TmpEvent {
       */
     final class TextStream private[TmpEvent] (
         queue: Queue[Option[String]],
-        // FIX-PRE-MERGE (KR) : mutex / consume-once guard
+        // TODO (KR) : mutex / consume-once guard
     ) extends RichData.Stream {
 
       def stream: UStream[String] =
@@ -71,7 +131,7 @@ object TmpEvent {
     /** A fragmented binary message, delivered as its parts arrive. Same shape as [[TextStream]]. */
     final class BinaryStream private[TmpEvent] (
         queue: Queue[Option[Chunk[Byte]]],
-        // FIX-PRE-MERGE (KR) : mutex / consume-once guard
+        // TODO (KR) : mutex / consume-once guard
     ) extends RichData.Stream {
 
       def stream: UStream[Chunk[Byte]] =
