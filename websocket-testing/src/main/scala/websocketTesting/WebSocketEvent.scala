@@ -282,15 +282,17 @@ object WebSocketEvent {
   // =====| convert3 : collect streams into consts |=====
 
   /**
-    * MUST be concurrent (`mapZIOPar`, which preserves order), never `mapZIO`: `convert2` emits a `Stream`
-    * message as soon as its first fragment arrives, and that stream only ends when `convert2` sees the final
-    * continuation — a LATER upstream element. A sequential stage blocking in `toConst` would never let the
-    * puller reach it: deadlock (observed on the fragmented `firehose` message). A stream-tier consumer has to
-    * run alongside the puller; parallelism 2 is enough because at most one fragmented message is open at a time.
+    * The `buffer` is load-bearing: `convert2` emits a `Stream` message as soon as its first fragment arrives,
+    * and that stream only ends when `convert2` sees the final continuation — a LATER upstream element. Without
+    * decoupling, this stage blocking in `toConst` would stop the puller from ever reaching it: deadlock
+    * (observed on the fragmented `firehose` message). `buffer` runs the upstream in its own fiber, so the puller
+    * keeps advancing while `toConst` waits — sequential effects, order preserved, no parallelism. The bound is
+    * safe: continuation frames emit nothing downstream, so only control frames interleaved mid-message
+    * (`Ping`/`Pong`/`Close`, which the RFC permits) consume capacity.
     */
   extension [R, E](self: ZStream[R, E, WebSocketEvent[WebSocketEvent.RichData]])
     def convert3: ZStream[R, E, WebSocketEvent[WebSocketEvent.RichData.Const]] =
-      self.mapZIOPar(2) {
+      self.buffer(16).mapZIO {
         case Data(data)       => data.toConst.map(Data(_))
         case nonData: NonData => ZIO.succeed { nonData }
       }
