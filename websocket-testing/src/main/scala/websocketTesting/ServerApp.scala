@@ -1,31 +1,14 @@
 package websocketTesting
 
-import java.nio.charset.StandardCharsets
 import oxygen.cli.*
 import oxygen.executable.*
-import oxygen.http.websocket.*
-import oxygen.http.websocket.WebSocketEvent.*
+import oxygen.http.server.*
 import zio.*
-import zio.http.*
-import zio.http.ChannelEvent.Read
 
 /**
-  * `server` sub-app (`@execute`): one zio-http websocket app per route, each with different open/close
-  * semantics, so the `client` commands can probe the hub against every way a connection can end.
-  *
-  * {{{
-  *   route  | open                        | close
-  *   -------|-----------------------------|-------------------------------------------------------------
-  *   /ws/1  | greets                      | echoes; never closes on its own; `end` → shutdown (Netty 1000)
-  *   /ws/2  | greets                      | echoes; after 3 messages → 4002 "quota reached"
-  *   /ws/3  | says "not welcome"          | closes immediately → 1008 PolicyViolation "not allowed"
-  *   /ws/4  | greets                      | echoes; `die` → the handler dies (a defect, no Close frame)
-  *   /ws/5  | silent (no greeting)        | ignores everything; never closes
-  *   /ws/6  | sends burst-1..10 at once   | + one fragmented message, then closes → 1000 "burst complete"
-  * }}}
-  *
-  * Every app consumes the channel as typed [[WebSocketEvent]]s (`WebSocketEvent.events`): whole messages,
-  * reassembled upstream, matched explicitly.
+  * `server` sub-app (`@execute`): serves [[WebSocketTestingApi]] through the normal oxygen-http endpoint
+  * derivation (`DeriveEndpoints` → `Endpoints` → `CompiledEndpoints` → `Server`), so the websocket routes are
+  * real endpoints in the endpoint tree — see [[WebSocketTestingApi]] for the route table.
   *
   * `--timeout-seconds N` makes the server stop itself after N seconds: a self-imposed ceiling so a test run
   * can never leave a stray JVM behind, and it exercises clean server teardown for free.
@@ -37,131 +20,31 @@ final case class ServerApp() extends CliApp[Any, Any] derives CompiledCliApp.Der
       @named port: Int = 7000,
       @named timeoutSeconds: Option[Int],
   ): Effect = {
-    val serve: URIO[Server, Unit] =
-      timeoutSeconds match
-        case Some(s) =>
-          ZIO.logInfo(s"server.serving port=$port (self-timeout ${s}s)") *>
-            Server.serve(ServerApp.routes).timeout(s.seconds) *>
-            ZIO.logInfo("server.timeout -> stopping")
-        case None =>
-          ZIO.logInfo(s"server.serving port=$port (no self-timeout)") *>
-            Server.serve(ServerApp.routes)
+    val serve: RIO[Server & Server.Config & CompiledEndpoints, Unit] =
+      ZIO.scoped {
+        Server.serve *> {
+          timeoutSeconds match
+            case Some(s) => ZIO.logInfo(s"server.serving port=$port (self-timeout ${s}s)") *> ZIO.sleep(s.seconds) *> ZIO.logInfo("server.timeout -> stopping")
+            case None    => ZIO.logInfo(s"server.serving port=$port (no self-timeout)") *> ZIO.never
+        }
+      }
 
     serve.provide(
-      ZLayer.succeed(Server.Config.default.port(port)),
-      Server.live,
+      ZLayer.succeed(LiveWebSocketTestingApi()),
+      ServerApp.endpoints.toLayer,
+      ZLayer.succeed(CompiledMiddlewares.empty),
+      CompiledEndpoints.layer,
+      Server.Config.defaultLayer,
+      Server.layer.simple(port),
     ) *> ZIO.logInfo("server.exit")
   }
 
 }
 object ServerApp {
 
-  private type Event = WebSocketEvent[RichData.Const]
+  given DeriveEndpoints[WebSocketTestingApi] = DeriveEndpoints.derived
 
-  private val config: WebSocketConfig =
-    WebSocketConfig.default.forwardCloseFrames(true).forwardPongFrames(true)
-
-  private def text(value: String): WebSocketChannelEvent =
-    Read(WebSocketFrame.text(value))
-
-  /** Server-side close with an explicit, typed status (literals are compile-time checked via `WebSocketCloseStatus(n)`). */
-  private def closeWith(channel: WebSocketChannel, status: WebSocketCloseStatus, reason: Option[String]): Task[Unit] =
-    channel.send(Read(WebSocketFrame.Close(status.code, reason))) *> channel.shutdown
-
-  private def app(name: String)(handle: WebSocketChannel => Task[Unit]): WebSocketApp[Any] =
-    Handler.webSocket { channel =>
-      ZIO.logInfo(s"$name.channel.start") *> handle(channel) *> ZIO.logInfo(s"$name.channel.end")
-    }.withConfig(config)
-
-  /** Every event an app's `handle` didn't claim, logged the same way — exhaustive over [[WebSocketEvent]], no catch-all. */
-  private def defaultHandle(name: String): Event => Task[Unit] = {
-    case Registered                        => ZIO.logDebug(s"$name.registered")
-    case HandshakeComplete                 => ZIO.logDebug(s"$name.handshakeComplete (unhandled by this app)")
-    case HandshakeTimeout                  => ZIO.logWarning(s"$name.handshakeTimeout")
-    case Ping                              => ZIO.logDebug(s"$name.received.ping")
-    case Pong                              => ZIO.logDebug(s"$name.received.pong")
-    case Close(status, reason)             => ZIO.logInfo(s"$name.received.close : status=$status reason=$reason")
-    case ExceptionCaught(cause)            => ZIO.logError(s"$name.exceptionCaught : ${cause.getMessage}")
-    case Unregistered                      => ZIO.logInfo(s"$name.unregistered")
-    case Data(RichData.ConstText(value))   => ZIO.logInfo(s"$name.received.unhandled.text : $value")
-    case Data(RichData.ConstBinary(bytes)) => ZIO.logInfo(s"$name.received.unhandled.binary : ${bytes.length} bytes")
-  }
-
-  private def receiveLoop(name: String, channel: WebSocketChannel)(handle: PartialFunction[Event, Task[Unit]]): Task[Unit] =
-    WebSocketEvent.events(channel).runForeach { event => handle.applyOrElse(event, defaultHandle(name)) }
-
-  // =====| the apps |=====
-
-  private val echoApp: WebSocketApp[Any] =
-    app("ws1-echo") { channel =>
-      receiveLoop("ws1-echo", channel) {
-        case HandshakeComplete               => channel.send(text("hello from /ws/1"))
-        case Data(RichData.ConstText("end")) => ZIO.logInfo("ws1-echo.received.end -> channel.shutdown (SERVER terminates, Netty default 1000)") *> channel.shutdown
-        case Data(RichData.ConstText(value)) => channel.send(text(s"echo: $value"))
-      }
-    }
-
-  private val quotaApp: WebSocketApp[Any] =
-    app("ws2-quota") { channel =>
-      Ref.make(0).flatMap { count =>
-        receiveLoop("ws2-quota", channel) {
-          case HandshakeComplete               => channel.send(text("hello from /ws/2 (quota: 3 messages)"))
-          case Data(RichData.ConstText(value)) =>
-            count.updateAndGet(_ + 1).flatMap { n =>
-              if n < 3 then channel.send(text(s"echo: $value"))
-              else channel.send(text(s"echo: $value")) *> ZIO.logInfo("ws2-quota.quota-reached -> close 4002") *> closeWith(channel, WebSocketCloseStatus(4002), Some("quota reached"))
-            }
-        }
-      }
-    }
-
-  private val rejectApp: WebSocketApp[Any] =
-    app("ws3-reject") { channel =>
-      receiveLoop("ws3-reject", channel) {
-        case HandshakeComplete =>
-          channel.send(text("not welcome")) *>
-            ZIO.logInfo("ws3-reject.rejecting -> close 1008") *>
-            closeWith(channel, WebSocketCloseStatus.Protocol1xxx.PolicyViolation, Some("not allowed"))
-      }
-    }
-
-  private val crashApp: WebSocketApp[Any] =
-    app("ws4-crash") { channel =>
-      receiveLoop("ws4-crash", channel) {
-        case HandshakeComplete               => channel.send(text("hello from /ws/4"))
-        case Data(RichData.ConstText("die")) => ZIO.logWarning("ws4-crash.received.die -> dying (defect, no Close frame)") *> ZIO.dieMessage("ws4-crash: handler died on purpose")
-        case Data(RichData.ConstText(value)) => channel.send(text(s"echo: $value"))
-      }
-    }
-
-  private val silentApp: WebSocketApp[Any] =
-    app("ws5-silent") { channel =>
-      receiveLoop("ws5-silent", channel) {
-        case Data(RichData.ConstText(value)) => ZIO.logInfo(s"ws5-silent.ignoring : $value")
-      }
-    }
-
-  private val firehoseApp: WebSocketApp[Any] =
-    app("ws6-firehose") { channel =>
-      receiveLoop("ws6-firehose", channel) {
-        case HandshakeComplete =>
-          ZIO.foreachDiscard(1 to 10) { i => channel.send(text(s"burst-$i")) } *>
-            // one deliberately FRAGMENTED message (non-final Text + final Continuation) to exercise reassembly
-            channel.send(Read(WebSocketFrame.Text("burst-11-frag", false))) *>
-            channel.send(Read(WebSocketFrame.Continuation(Chunk.fromArray("mented".getBytes(StandardCharsets.UTF_8)), true))) *>
-            ZIO.logInfo("ws6-firehose.burst-sent (10 + 1 fragmented) -> close 1000") *>
-            closeWith(channel, WebSocketCloseStatus.Protocol1xxx.NormalClosure, Some("burst complete"))
-      }
-    }
-
-  val routes: Routes[Any, Response] =
-    Routes(
-      Method.GET / "ws" / "1" -> handler(echoApp.toResponse),
-      Method.GET / "ws" / "2" -> handler(quotaApp.toResponse),
-      Method.GET / "ws" / "3" -> handler(rejectApp.toResponse),
-      Method.GET / "ws" / "4" -> handler(crashApp.toResponse),
-      Method.GET / "ws" / "5" -> handler(silentApp.toResponse),
-      Method.GET / "ws" / "6" -> handler(firehoseApp.toResponse),
-    )
+  val endpoints: Endpoints[WebSocketTestingApi] =
+    Endpoints.empty.add[WebSocketTestingApi]
 
 }

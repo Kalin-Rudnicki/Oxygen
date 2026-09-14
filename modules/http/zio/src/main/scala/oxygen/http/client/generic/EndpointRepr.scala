@@ -3,6 +3,7 @@ package oxygen.http.client.generic
 import oxygen.http.client.*
 import oxygen.http.core.*
 import oxygen.http.core.generic.*
+import oxygen.http.websocket.WebSocket
 import oxygen.predef.core.*
 import oxygen.quoted.*
 import scala.quoted.*
@@ -156,13 +157,37 @@ object EndpointRepr {
   }
 
   //////////////////////////////////////////////////////////////////////////////////////////////////////
+  //      FromWebSocket
+  //////////////////////////////////////////////////////////////////////////////////////////////////////
+
+  final class FromWebSocket[Api](val route: RouteRepr.ReturningWebSocket[Api], val classSym: Symbol) extends EndpointRepr[Api] {
+    import route.given
+
+    override type Out = WebSocket[route.ErrorOut, route.ClientMsg, route.ServerMsg]
+    override val outTpe: Type[Out] = Type.of[Out]
+
+    override protected def makeImpl(using Quotes): Expr[DerivedClientEndpointImpl[In, WebSocket[route.ErrorOut, route.ClientMsg, route.ServerMsg]]] =
+      '{
+        DerivedClientEndpointImpl.FromWebSocket[route.In, route.ErrorOut, route.ClientMsg, route.ServerMsg](
+          extras = $extrasExpr,
+          requestCodec = ${ route.requestCodec },
+          errorCodec = ${ route.errorCodec },
+          clientMsgCodec = ${ route.clientMsgCodec },
+          serverMsgCodec = ${ route.serverMsgCodec },
+        )
+      }
+
+  }
+
+  //////////////////////////////////////////////////////////////////////////////////////////////////////
   //      Entry/Helpers
   //////////////////////////////////////////////////////////////////////////////////////////////////////
 
   def apply[Api](route: RouteRepr[Api], classSym: Symbol): EndpointRepr[Api] =
     route match
-      case route: RouteRepr.ReturningZIO[Api]   => EndpointRepr.FromZIO[Api](route, classSym)
-      case route: RouteRepr.ReturningSSE[Api]   => EndpointRepr.FromSSE[Api](route, classSym)
-      case route: RouteRepr.ReturningLines[Api] => EndpointRepr.FromLines[Api](route, classSym)
+      case route: RouteRepr.ReturningZIO[Api]       => EndpointRepr.FromZIO[Api](route, classSym)
+      case route: RouteRepr.ReturningSSE[Api]       => EndpointRepr.FromSSE[Api](route, classSym)
+      case route: RouteRepr.ReturningLines[Api]     => EndpointRepr.FromLines[Api](route, classSym)
+      case route: RouteRepr.ReturningWebSocket[Api] => EndpointRepr.FromWebSocket[Api](route, classSym)
 
 }

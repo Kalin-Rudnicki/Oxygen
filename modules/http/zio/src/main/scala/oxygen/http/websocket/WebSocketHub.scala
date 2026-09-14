@@ -1,5 +1,6 @@
 package oxygen.http.websocket
 
+import oxygen.http.client.{Client as OxygenClient, SendRequest}
 import oxygen.http.websocket.WebSocketEvent.RichData
 import zio.*
 import zio.http.*
@@ -7,40 +8,42 @@ import zio.http.ChannelEvent.Read
 import zio.stream.*
 
 /**
-  * Client-side typed websocket hub: `send`/`receive` callable as ordinary methods OUTSIDE the zio-http handler
-  * (the "escape the handler" shape), with a `close` that must not deadlock.
+  * A typed websocket hub: `send`/`receive` callable as ordinary methods OUTSIDE the zio-http handler (the
+  * "escape the handler" shape), on EITHER side of the connection, with a `close` that must not deadlock.
+  *
+  * The same hub serves both ends: a server attaches one to the channel its `Handler.webSocket` receives
+  * ([[WebSocketHub.attach]]); a client gets one back from [[WebSocketHub.connect]], which attaches inside the
+  * connecting app's handler and hands the hub out through a promise.
   *
   * How the escape works — deliberately different from the old `RawWebSocket_Legacy` attempt:
-  *   - the handler hands the live [[WebSocketChannel]] out through a Promise, then keeps itself alive by
-  *     draining [[WebSocketEvent.events]] (the stream form of `receiveAll`). That stream ends by itself on
-  *     `Unregistered`, so nothing is ever parked on a "done" promise and nothing needs interrupting in order;
+  *   - the hub keeps the channel alive by draining [[WebSocketEvent.richEvents]] (the stream form of
+  *     `receiveAll`) in its own fiber. That stream ends by itself on `Unregistered`, so nothing is ever parked
+  *     on a "done" promise and nothing needs interrupting in order;
   *   - `send*` write straight to the channel (safe from any fiber);
-  *   - the handler feeds every inbound message into a queue that `receive*` drain, and appends a `Closed`
-  *     sentinel when the channel goes away. The sentinel is re-offered by whoever consumes it, so NO
-  *     `receive` can ever block forever after the connection closes (a deadlock vector);
+  *   - the loop feeds every inbound message — undecoded, so a fragmented message never blocks the puller — into
+  *     a queue that `receive*` drain and decode, and appends a `Closed` sentinel when the channel goes away. The
+  *     sentinel is re-offered by whoever consumes it, so NO `receive` can ever block forever after the
+  *     connection closes (a deadlock vector);
   *   - `close` = send our own Close frame (so the code is ours, not Netty's default `1000/"Bye"`) +
   *     `channel.shutdown` + await the `Unregistered`-fed promise under a timeout. Idempotent. A scope
   *     finalizer calls it if the user didn't.
   *
   * Frame-level concerns — fragment reassembly, close-code decoding, the event taxonomy — live in
-  * [[WebSocketEvent]]; the hub consumes whole messages and matches every event case explicitly.
+  * [[WebSocketEvent]]; message encoding in [[WebSocketCodec]]; the hub matches every event case explicitly.
   */
 final class WebSocketHub[Send, Receive] private (
     channel: WebSocketChannel,
-    inbound: Queue[WebSocketHub.Inbound[Receive]],
+    inbound: Queue[WebSocketHub.Inbound],
     closed: Promise[Nothing, WebSocketHub.CloseInfo],
     closeRequested: Ref[Boolean],
     config: WebSocketHub.Config,
-)(using sendCodec: WebSocketCodec[Send]) {
+)(using sendCodec: WebSocketCodec[Send], receiveCodec: WebSocketCodec[Receive]) {
   import WebSocketHub.*
-
-  private def frame(value: Send): WebSocketChannelEvent =
-    Read(WebSocketFrame.text(sendCodec.encode(value)))
 
   def send(value: Send): IO[WebSocketError, Unit] =
     closed.isDone.flatMap {
       case true  => ZIO.fail(WebSocketError.Closed)
-      case false => channel.send(frame(value)).mapError(WebSocketError.SendFailure(_))
+      case false => sendData(channel, sendCodec.encode(value)).mapError(WebSocketError.SendFailure(_))
     }
 
   def sendAll(values: Iterable[Send]): IO[WebSocketError, Unit] =
@@ -48,7 +51,7 @@ final class WebSocketHub[Send, Receive] private (
 
   def receive1: IO[WebSocketError, Receive] =
     inbound.take.flatMap {
-      case Inbound.Message(value) => ZIO.succeed(value)
+      case Inbound.Message(data)  => receiveCodec.decode(data).mapError(WebSocketError.DecodingFailure(_))
       case Inbound.Failure(error) => ZIO.fail(error)
       case Inbound.Closed(info)   => inbound.offer(Inbound.Closed(info)) *> ZIO.fail(WebSocketError.Closed)
     }
@@ -60,7 +63,7 @@ final class WebSocketHub[Send, Receive] private (
   def receiveStream: Stream[WebSocketError, Receive] =
     ZStream.repeatZIOOption {
       inbound.take.flatMap {
-        case Inbound.Message(value) => ZIO.succeed(value)
+        case Inbound.Message(data)  => receiveCodec.decode(data).mapError { e => Some(WebSocketError.DecodingFailure(e)) }
         case Inbound.Failure(error) => ZIO.fail(Some(error))
         case Inbound.Closed(info)   => inbound.offer(Inbound.Closed(info)) *> ZIO.fail(None)
       }
@@ -106,6 +109,10 @@ object WebSocketHub {
     val default: Config = Config(handshakeTimeout = 5.seconds, closeTimeout = 5.seconds)
   }
 
+  /** What zio-http must forward for the hub to see the whole lifecycle. */
+  val webSocketConfig: WebSocketConfig =
+    WebSocketConfig.default.forwardCloseFrames(true).forwardPongFrames(true)
+
   /**
     * How the connection ended. `status` is the peer's Close-frame code when we saw one; `None` when WE
     * initiated the close (the peer's reply isn't observed) or the peer sent an out-of-range code; and the
@@ -120,17 +127,39 @@ object WebSocketHub {
     val none: CloseInfo = CloseInfo(status = None, reason = None)
   }
 
-  sealed trait Inbound[+A]
+  sealed trait Inbound
   object Inbound {
-    final case class Message[A](value: A) extends Inbound[A]
-    final case class Failure(error: WebSocketError) extends Inbound[Nothing]
-    final case class Closed(info: CloseInfo) extends Inbound[Nothing]
+    final case class Message(data: RichData) extends Inbound
+    final case class Failure(error: WebSocketError) extends Inbound
+    final case class Closed(info: CloseInfo) extends Inbound
   }
 
-  private def decodeInbound[Receive](text: String)(using codec: WebSocketCodec[Receive]): Inbound[Receive] =
-    codec.decode(text) match
-      case Right(value) => Inbound.Message(value)
-      case Left(error)  => Inbound.Failure(WebSocketError.DecodingFailure(text, error))
+  //////////////////////////////////////////////////////////////////////////////////////////////////////
+  //      Sending
+  //////////////////////////////////////////////////////////////////////////////////////////////////////
+
+  private def frame(f: WebSocketFrame): WebSocketChannelEvent = Read(f)
+
+  /**
+    * A `Const` is one final frame. A `Stream` is sent fragmented: an EMPTY non-final opening frame (which fixes
+    * the message kind — text or binary — and is RFC-valid), one continuation per part, then an empty final
+    * continuation. Opening with an empty frame means no part has to be held back to learn which one is last, and
+    * text parts can be sent as raw bytes (a `Text` frame takes a `String`, which a byte-split part might not be).
+    */
+  private def sendData(channel: WebSocketChannel, data: RichData): Task[Unit] =
+    data match
+      case RichData.ConstText(text)      => channel.send(frame(WebSocketFrame.Text(text, true)))
+      case RichData.ConstBinary(bytes)   => channel.send(frame(WebSocketFrame.Binary(bytes, true)))
+      case stream: RichData.TextStream   => channel.send(frame(WebSocketFrame.Text("", false))) *> sendFragments(channel, stream.bytes)
+      case stream: RichData.BinaryStream => channel.send(frame(WebSocketFrame.Binary(Chunk.empty, false))) *> sendFragments(channel, stream.bytes)
+
+  private def sendFragments(channel: WebSocketChannel, parts: UStream[Chunk[Byte]]): Task[Unit] =
+    parts.runForeach { part => channel.send(frame(WebSocketFrame.Continuation(part, false))) } *>
+      channel.send(frame(WebSocketFrame.Continuation(Chunk.empty, true)))
+
+  //////////////////////////////////////////////////////////////////////////////////////////////////////
+  //      Attaching
+  //////////////////////////////////////////////////////////////////////////////////////////////////////
 
   /** No Close frame from the peer and we didn't ask to close → the peer vanished: report 1006. */
   private def finalCloseInfo(frame: CloseInfo, closeWasRequested: Boolean): CloseInfo =
@@ -138,74 +167,118 @@ object WebSocketHub {
     else frame
 
   /** Every [[WebSocketEvent]] case, explicitly — whole messages only; the frame-level work is done upstream. */
-  private def onEvent[Receive](
-      event: WebSocketEvent[RichData.Const],
+  private def onEvent(
+      event: WebSocketEvent[RichData],
       ready: Promise[Nothing, Unit],
-      inbound: Queue[Inbound[Receive]],
+      inbound: Queue[Inbound],
       closeFrame: Ref[CloseInfo],
-  )(using WebSocketCodec[Receive]): UIO[Unit] =
+  ): UIO[Unit] =
     event match
       case WebSocketEvent.Registered                             => ZIO.logDebug("hub.handler.registered")
       case WebSocketEvent.HandshakeComplete                      => ZIO.logInfo("hub.handler.handshakeComplete") *> ready.succeed(()).unit
-      case WebSocketEvent.HandshakeTimeout                       => ZIO.logError("hub.handler.handshakeTimeout (connect will fail via HandshakeTimeout)")
+      case WebSocketEvent.HandshakeTimeout                       => ZIO.logError("hub.handler.handshakeTimeout")
       case WebSocketEvent.Ping                                   => ZIO.logDebug("hub.handler.ping (Netty replies with Pong itself)")
       case WebSocketEvent.Pong                                   => ZIO.logDebug("hub.handler.pong")
       case WebSocketEvent.Close(status, reason)                  => ZIO.logInfo(s"hub.handler.closeFrame : status=$status reason=$reason") *> closeFrame.set(CloseInfo(Some(status), reason))
       case WebSocketEvent.ExceptionCaught(error: WebSocketError) => ZIO.logError(s"hub.handler.protocolViolation : ${error.getMessage}") *> inbound.offer(Inbound.Failure(error)).unit
       case WebSocketEvent.ExceptionCaught(cause) => ZIO.logError(s"hub.handler.exceptionCaught : ${cause.getMessage}") *> inbound.offer(Inbound.Failure(WebSocketError.ExceptionCaught(cause))).unit
       case WebSocketEvent.Unregistered           => ZIO.logInfo("hub.handler.unregistered")
-      case WebSocketEvent.Data(RichData.ConstText(text))    => inbound.offer(decodeInbound[Receive](text)).unit
-      case WebSocketEvent.Data(RichData.ConstBinary(bytes)) => inbound.offer(Inbound.Failure(WebSocketError.UnsupportedBinaryMessage(bytes.length))).unit
+      case WebSocketEvent.Data(data)             => inbound.offer(Inbound.Message(data)).unit
 
-  private def makeApp[Receive](
-      channelPromise: Promise[Nothing, WebSocketChannel],
-      ready: Promise[Nothing, Unit],
-      inbound: Queue[Inbound[Receive]],
-      closed: Promise[Nothing, CloseInfo],
-      closeRequested: Ref[Boolean],
-  )(using WebSocketCodec[Receive]): WebSocketApp[Any] =
-    Handler.webSocket { channel =>
-      Ref.make(CloseInfo.none).flatMap { closeFrame =>
-        val loop: Task[Unit] =
-          ZIO.logInfo("hub.handler.start") *>
-            channelPromise.succeed(channel) *> // ESCAPE: hand the channel out to the hub
-            WebSocketEvent.events(channel).runForeach { event => onEvent[Receive](event, ready, inbound, closeFrame) }
-
-        // `ensuring` so the hub is told the connection is over on EVERY exit path (normal, failure, or
-        // interruption when the enclosing scope closes) — otherwise `close`/`receive*` could wait forever.
-        loop.ensuring {
-          closeFrame.get.zip(closeRequested.get).flatMap { (frame, requested) =>
-            val info: CloseInfo = finalCloseInfo(frame, requested)
-            closed.succeed(info) *> inbound.offer(Inbound.Closed(info)) *> ZIO.logInfo(s"hub.handler.end : $info")
-          }
-        }
-      }
-    }.withConfig(WebSocketConfig.default.forwardCloseFrames(true).forwardPongFrames(true))
-
-  def connect[Send, Receive](
-      url: String,
+  /**
+    * Attach a hub to a live channel (either side). The event loop runs in a fiber bound to the given `Scope`,
+    * and the hub is handed back once the handshake completes — so a `send` can never race the upgrade. Fails
+    * with [[WebSocketError.HandshakeFailed]] if the channel ends first, or [[WebSocketError.HandshakeTimeout]].
+    */
+  def attach[Send, Receive](
+      channel: WebSocketChannel,
       config: Config,
-  )(using WebSocketCodec[Send], WebSocketCodec[Receive]): ZIO[Client & Scope, WebSocketError, WebSocketHub[Send, Receive]] =
+  )(using WebSocketCodec[Send], WebSocketCodec[Receive]): ZIO[Scope, WebSocketError, WebSocketHub[Send, Receive]] =
     for {
-      channelPromise <- Promise.make[Nothing, WebSocketChannel]
       ready <- Promise.make[Nothing, Unit]
-      inbound <- Queue.unbounded[Inbound[Receive]]
+      inbound <- Queue.unbounded[Inbound]
       closed <- Promise.make[Nothing, CloseInfo]
       closeRequested <- Ref.make(false)
-      _ <- ZIO.logInfo(s"hub.connect : $url")
-      resp <- makeApp(channelPromise, ready, inbound, closed, closeRequested).connect(url).mapError(WebSocketError.ConnectFailure(_))
-      _ <- ZIO.logInfo(s"hub.connect.response : ${resp.status}")
-      channel <- channelPromise.await.timeoutFail(WebSocketError.HandshakeTimeout(config.handshakeTimeout))(config.handshakeTimeout)
-      _ <- ready.await.timeoutFail(WebSocketError.HandshakeTimeout(config.handshakeTimeout))(config.handshakeTimeout)
-      hub = new WebSocketHub[Send, Receive](channel, inbound, closed, closeRequested, config)
+      closeFrame <- Ref.make(CloseInfo.none)
+      loop: Task[Unit] =
+        ZIO.logInfo("hub.handler.start") *>
+          WebSocketEvent.richEvents(channel).runForeach { event => onEvent(event, ready, inbound, closeFrame) }
+      // `ensuring` so the hub is told the connection is over on EVERY exit path (normal, failure, or
+      // interruption when the enclosing scope closes) — otherwise `close`/`receive*` could wait forever.
+      _ <- loop.ensuring {
+        closeFrame.get.zip(closeRequested.get).flatMap { (frame, requested) =>
+          val info: CloseInfo = finalCloseInfo(frame, requested)
+          closed.succeed(info) *> inbound.offer(Inbound.Closed(info)) *> ZIO.logInfo(s"hub.handler.end : $info")
+        }
+      }.forkScoped
+      _ <- ready.await
+        .raceFirst(closed.await.flatMap { info => ZIO.fail(WebSocketError.HandshakeFailed(info)) })
+        .timeoutFail(WebSocketError.HandshakeTimeout(config.handshakeTimeout))(config.handshakeTimeout)
+    } yield new WebSocketHub[Send, Receive](channel, inbound, closed, closeRequested, config)
+
+  //////////////////////////////////////////////////////////////////////////////////////////////////////
+  //      Connecting (client side)
+  //////////////////////////////////////////////////////////////////////////////////////////////////////
+
+  /**
+    * The connecting app: attaches a hub inside the handler, hands it out through `hubPromise`, and keeps the
+    * handler (and so the hub's scope) alive until the connection is over.
+    */
+  private def makeApp[Send, Receive](
+      hubPromise: Promise[WebSocketError, WebSocketHub[Send, Receive]],
+      config: Config,
+  )(using WebSocketCodec[Send], WebSocketCodec[Receive]): WebSocketApp[Any] =
+    Handler.webSocket { channel =>
+      ZIO.scoped {
+        attach[Send, Receive](channel, config).foldZIO(
+          error => hubPromise.fail(error),
+          hub => hubPromise.succeed(hub) *> hub.awaitClosed, // ESCAPE: hand the hub out, then stay alive until the channel is gone
+        )
+      }
+    }.withConfig(webSocketConfig)
+
+  private def awaitHub[Send, Receive](
+      hubPromise: Promise[WebSocketError, WebSocketHub[Send, Receive]],
+      config: Config,
+  ): ZIO[Scope, WebSocketError, WebSocketHub[Send, Receive]] =
+    for {
+      hub <- hubPromise.await.timeoutFail(WebSocketError.HandshakeTimeout(config.handshakeTimeout))(config.handshakeTimeout)
       // Safety net: closing the scope closes the connection even if the caller never called `close`.
-      // Registered AFTER `connect`'s own finalizer, so it runs BEFORE zio-http tears the channel down.
+      // Registered AFTER the connect's own finalizer, so it runs BEFORE zio-http tears the channel down.
       _ <- ZIO.addFinalizer {
         ZIO.logInfo("hub.finalizer.start") *>
           hub.close.catchAll { e => ZIO.logError(s"hub.finalizer.close failed : ${e.getMessage}") } *>
           ZIO.logInfo("hub.finalizer.end")
       }
       _ <- ZIO.logInfo("hub.connect.ready")
+    } yield hub
+
+  /** Connect by URL, using a raw zio-http [[Client]] from the environment. */
+  def connect[Send, Receive](
+      url: String,
+      config: Config,
+  )(using WebSocketCodec[Send], WebSocketCodec[Receive]): ZIO[Client & Scope, WebSocketError, WebSocketHub[Send, Receive]] =
+    for {
+      hubPromise <- Promise.make[WebSocketError, WebSocketHub[Send, Receive]]
+      _ <- ZIO.logInfo(s"hub.connect : $url")
+      resp <- makeApp(hubPromise, config).connect(url).mapError(WebSocketError.ConnectFailure(_))
+      _ <- ZIO.logInfo(s"hub.connect.response : ${resp.status}")
+      hub <- awaitHub(hubPromise, config)
+    } yield hub
+
+  /** Connect through an oxygen-http [[OxygenClient]] with an already-encoded request (what a derived client does). */
+  def connect[Send, Receive](
+      client: OxygenClient,
+      request: SendRequest,
+      extras: OxygenClient.RequestExtras,
+      config: Config,
+  )(using WebSocketCodec[Send], WebSocketCodec[Receive]): ZIO[Scope, WebSocketError, WebSocketHub[Send, Receive]] =
+    for {
+      hubPromise <- Promise.make[WebSocketError, WebSocketHub[Send, Receive]]
+      _ <- ZIO.logInfo(s"hub.connect : ${extras.apiName}.${extras.endpointName}")
+      resp <- client.connect(request, makeApp(hubPromise, config), extras).mapError(WebSocketError.ConnectFailure(_))
+      _ <- ZIO.logInfo(s"hub.connect.response : ${resp.status}")
+      hub <- awaitHub(hubPromise, config)
     } yield hub
 
 }

@@ -4,6 +4,7 @@ import oxygen.http.core.*
 import oxygen.http.core.partial.*
 import oxygen.http.model.internal.*
 import oxygen.http.schema.partial.*
+import oxygen.http.websocket.{WebSocket, WebSocketCloseCodes, WebSocketCodec, WebSocketErrorCodec}
 import oxygen.meta.{*, given}
 import oxygen.meta.k0.*
 import oxygen.predef.core.*
@@ -531,6 +532,96 @@ object RouteRepr {
   }
 
   //////////////////////////////////////////////////////////////////////////////////////////////////////
+  //      ReturningWebSocket
+  //////////////////////////////////////////////////////////////////////////////////////////////////////
+
+  /**
+    * `def f(...): WebSocket[E, ClientMsg, ServerMsg]`. The handshake is a bodiless GET, so the route must be
+    * `@route.get` and may not take a `@param.body`; `E` travels in the Close frame ([[WebSocketErrorCodec]]),
+    * not in an HTTP response, and the messages need a [[WebSocketCodec]] each (any schema type has one).
+    */
+  final class ReturningWebSocket[Api](
+      defDef: DefDef,
+      _apiType: Type[Api],
+      _errorOutTypeRepr: TypeRepr,
+      _webSocketTypeRepr: TypeRepr,
+      _quotes: Quotes,
+  )(
+      _clientMsgTypeRepr: TypeRepr,
+      _serverMsgTypeRepr: TypeRepr,
+  ) extends RouteRepr[Api](defDef, _apiType, _errorOutTypeRepr, _webSocketTypeRepr, _quotes) {
+
+    type ClientMsg
+    type ServerMsg
+
+    given clientMsgType: Type[ClientMsg] = _clientMsgTypeRepr.asTypeOf
+    given serverMsgType: Type[ServerMsg] = _serverMsgTypeRepr.asTypeOf
+
+    httpMethod match
+      case Some(Method.GET) => ()
+      case Some(other)      => this.fail(s"a websocket handshake is always a GET; found @route.${other.name.toLowerCase} (use @route.get)")
+      case None             => this.fail("a websocket handshake is always a GET; use @route.get (not @route.any / @param.method)")
+
+    if allParamsInParseOrder.exists { case _: ParamRepr.AppliedBody[?] => true; case _ => false } then
+      this.fail("a websocket handshake has no body; remove the @param.body")
+
+    private def messageCodec[T: Type](role: String)(using Quotes): Expr[WebSocketCodec[T]] =
+      Implicits.searchOption[WebSocketCodec[T]].getOrElse {
+        this.fail(
+          s"""Unable to derive ${TypeRepr.of[WebSocketCodec[T]].showAnsiCode} for the websocket's $role message type.
+             |
+             |Adding a given instance for one of the following typeclasses should fix the problem:
+             |1. ${TypeRepr.of[oxygen.schema.PlainTextSchema[T]].showAnsiCode}
+             |2. ${TypeRepr.of[oxygen.schema.JsonSchema[T]].showAnsiCode}
+             |3. ${TypeRepr.of[WebSocketCodec[T]].showAnsiCode}
+             |""".stripMargin,
+        )
+      }
+
+    def clientMsgCodec(using Quotes): Expr[WebSocketCodec[ClientMsg]] = messageCodec[ClientMsg]("client")
+    def serverMsgCodec(using Quotes): Expr[WebSocketCodec[ServerMsg]] = messageCodec[ServerMsg]("server")
+
+    /** An explicit codec wins; otherwise `@wsStatusCode` codes + the error's schema (plain first, then json) as the reason. */
+    def errorCodec(using Quotes): Expr[WebSocketErrorCodec[ErrorOut]] =
+      Implicits.searchOption[WebSocketErrorCodec[ErrorOut]].getOrElse {
+        val closeCodes: Expr[WebSocketCloseCodes[ErrorOut]] =
+          Implicits.searchOption[WebSocketCloseCodes[ErrorOut]].getOrElse {
+            this.fail(
+              s"""Unable to derive ${TypeRepr.of[WebSocketErrorCodec[ErrorOut]].showAnsiCode} for the websocket's error type.
+                 |
+                 |Adding a given instance for one of the following typeclasses should fix the problem:
+                 |1. ${TypeRepr.of[WebSocketCloseCodes[ErrorOut]].showAnsiCode} (`derives WebSocketCloseCodes` with `@wsStatusCode` on the type / each case)
+                 |2. ${TypeRepr.of[WebSocketErrorCodec[ErrorOut]].showAnsiCode}
+                 |""".stripMargin,
+            )
+          }
+        val schema: Expr[oxygen.schema.SchemaLike[ErrorOut]] =
+          Implicits.searchOption[PlainTextSchema[ErrorOut]].getOrElse {
+            Implicits.searchOption[JsonSchema[ErrorOut]].getOrElse {
+              this.fail(
+                s"""Unable to derive a schema for the websocket's error type ${TypeRepr.of[ErrorOut].showAnsiCode} (encodes the Close reason).
+                   |
+                   |Oxygen looks for typeclass instances in the following order:
+                   |1. ${TypeRepr.of[oxygen.schema.PlainTextSchema[ErrorOut]].showAnsiCode}
+                   |2. ${TypeRepr.of[oxygen.schema.JsonSchema[ErrorOut]].showAnsiCode}
+                   |""".stripMargin,
+              )
+            }
+          }
+        '{ WebSocketErrorCodec.Standard[ErrorOut]($closeCodes, $schema) }
+      }
+
+    override def toIndentedString: IndentedString =
+      IndentedString.section(
+        s"[WebSocket Endpoint] < error = ${errorOutType.toTypeRepr.showAnsiCode}, client = ${clientMsgType.toTypeRepr.showAnsiCode}, server = ${serverMsgType.toTypeRepr.showAnsiCode}> ${defDef.name}:",
+      )(
+        IndentedString.section("params:")(allParamsInParseOrder.map(_.toIndentedString)*),
+        IndentedString.section("function params:")(functionParamsInParamOrder.map(_.toIndentedString)*),
+      )
+
+  }
+
+  //////////////////////////////////////////////////////////////////////////////////////////////////////
   //      derive
   //////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -552,6 +643,8 @@ object RouteRepr {
     Seq(
       "ZIO[Scope | Any, _, _]",
       "ServerSentEvents[_, _]",
+      "LineStream[_, _]",
+      "WebSocket[_, _, _]",
     )
 
   private def deriveRequired[Api: Type as apiTpe](defDef: DefDef)(using quotes: Quotes): RouteRepr[Api] =
@@ -560,6 +653,7 @@ object RouteRepr {
       case '[ZIO[Scope, e, a]]       => ReturningZIO(defDef, apiTpe, TypeRepr.of[e], TypeRepr.of[a], quotes)(true, TypeRepr.of[Scope])
       case '[ServerSentEvents[e, a]] => ReturningSSE(defDef, apiTpe, TypeRepr.of[e], TypeRepr.of[a], quotes)
       case '[LineStream[e, a]]       => ReturningLines(defDef, apiTpe, TypeRepr.of[e], TypeRepr.of[a], quotes)
+      case '[WebSocket[e, c, s]]     => ReturningWebSocket(defDef, apiTpe, TypeRepr.of[e], TypeRepr.of[WebSocket[e, c, s]], quotes)(TypeRepr.of[c], TypeRepr.of[s])
       case '[ZIO[r, _, _]]           => fail[Api](defDef)(s"Function returns a ZIO, but R type is not `Scope` or `Any`: ${TypeRepr.of[r].showAnsiCode}")
       case _ => fail[Api](defDef)(s"Function returns unknown type.\nExpected one of:${supportedTypeString.map { s => s"\n  - $s" }.mkString}\nGot: ${apiTpe.toTypeRepr.showAnsiCode}")
 

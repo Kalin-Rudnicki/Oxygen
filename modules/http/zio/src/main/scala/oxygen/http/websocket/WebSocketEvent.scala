@@ -129,34 +129,45 @@ object WebSocketEvent {
       * whole message must be valid UTF-8 — so `toConst` decodes once, and `stream` decodes through a
       * stateful decoder that carries split characters across parts. Consume-once: the parts are taken.
       */
-    final class TextStream private[WebSocketEvent] (
-        queue: Queue[Option[Chunk[Byte]]],
+    final class TextStream private[websocket] (
+        private[websocket] val bytes: UStream[Chunk[Byte]],
         // TODO (KR) : mutex / consume-once guard
     ) extends RichData.Stream {
 
-      private def bytes: UStream[Chunk[Byte]] =
-        ZStream.repeatZIOOption { queue.take.flatMap { ZIO.fromOption(_) } }
-
       // malformed UTF-8 in a text message is a protocol violation (1007); surfacing it as a typed failure is a follow-up
       def stream: UStream[String] =
-        bytes.flattenChunks.via(ZPipeline.utf8Decode).orDie
+        bytes.flattenChunks.via(ZPipeline.utf8Decode).orDie.filter(_.nonEmpty) // the decoder flushes an empty string at the end
 
       override def toConst: UIO[RichData.ConstText] =
         bytes.runCollect.map { parts => RichData.ConstText(new String(parts.flatten.toArray, StandardCharsets.UTF_8)) }
 
     }
+    object TextStream {
+
+      /** An outgoing fragmented text message: each element is sent as one (whole-string, so UTF-8-safe) fragment. */
+      def fromStrings(parts: UStream[String]): TextStream =
+        new TextStream(parts.map { part => Chunk.fromArray(part.getBytes(StandardCharsets.UTF_8)) })
+
+    }
 
     /** A fragmented binary message, delivered as its parts arrive. Same shape as [[TextStream]]. */
-    final class BinaryStream private[WebSocketEvent] (
-        queue: Queue[Option[Chunk[Byte]]],
+    final class BinaryStream private[websocket] (
+        private[websocket] val bytes: UStream[Chunk[Byte]],
         // TODO (KR) : mutex / consume-once guard
     ) extends RichData.Stream {
 
       def stream: UStream[Chunk[Byte]] =
-        ZStream.repeatZIOOption { queue.take.flatMap { ZIO.fromOption(_) } }
+        bytes
 
       override def toConst: UIO[RichData.ConstBinary] =
         stream.runCollect.map { parts => RichData.ConstBinary(parts.flatten) }
+
+    }
+    object BinaryStream {
+
+      /** An outgoing fragmented binary message: each chunk is sent as one fragment. */
+      def fromBytes(parts: UStream[Byte]): BinaryStream =
+        new BinaryStream(parts.chunks)
 
     }
 
@@ -176,9 +187,13 @@ object WebSocketEvent {
   def rawEvents(channel: WebSocketChannel): ZStream[Any, Throwable, WebSocketChannelEvent] =
     ZStream.repeatZIO(channel.receive).takeUntil(isTerminal)
 
+  /** The channel's events as typed, reassembled messages — a fragmented message arrives as a `Stream` while it is still in flight: `rawEvents.convert1.convert2`. */
+  def richEvents(channel: WebSocketChannel): ZStream[Any, Throwable, WebSocketEvent[RichData]] =
+    rawEvents(channel).convert1.convert2
+
   /** The channel's events as typed, reassembled, collected messages: `rawEvents.convert1.convert2.convert3`. */
   def events(channel: WebSocketChannel): ZStream[Any, Throwable, WebSocketEvent[RichData.Const]] =
-    rawEvents(channel).convert1.convert2.convert3
+    richEvents(channel).convert3
 
   //////////////////////////////////////////////////////////////////////////////////////////////////////
   //      Transforms
@@ -252,19 +267,26 @@ object WebSocketEvent {
       else start.flatMap { (state, stream) => open.set(state).as(Chunk.single(Data(stream))) }
     }
 
+  private def drain(queue: Queue[Option[Chunk[Byte]]]): UStream[Chunk[Byte]] =
+    ZStream.repeatZIOOption { queue.take.flatMap { ZIO.fromOption(_) } }
+
+  /** Empty fragments are legal on the wire (a stream is opened with one) but carry nothing: they never become a part. */
+  private def offerPart(queue: Queue[Option[Chunk[Byte]]], bytes: Chunk[Byte]): UIO[Unit] =
+    ZIO.when(bytes.nonEmpty) { queue.offer(Some(bytes)) }.unit
+
   private def openText(first: String): UIO[(Open, RichData.Stream)] =
     Queue.unbounded[Option[Chunk[Byte]]].flatMap { queue =>
-      queue.offer(Some(Chunk.fromArray(first.getBytes(StandardCharsets.UTF_8)))).as((Open.Text(queue), new RichData.TextStream(queue)))
+      offerPart(queue, Chunk.fromArray(first.getBytes(StandardCharsets.UTF_8))).as((Open.Text(queue), new RichData.TextStream(drain(queue))))
     }
 
   private def openBinary(first: Chunk[Byte]): UIO[(Open, RichData.Stream)] =
-    Queue.unbounded[Option[Chunk[Byte]]].flatMap { queue => queue.offer(Some(first)).as((Open.Binary(queue), new RichData.BinaryStream(queue))) }
+    Queue.unbounded[Option[Chunk[Byte]]].flatMap { queue => offerPart(queue, first).as((Open.Binary(queue), new RichData.BinaryStream(drain(queue)))) }
 
   /** Continuations feed the open message and emit nothing downstream; the final one ends it. Without an open message they are a protocol violation. */
   private def onContinuation(open: Ref[Open], bytes: Chunk[Byte], isFinal: Boolean): UIO[Chunk[WebSocketEvent[RichData]]] =
     open.get.flatMap {
-      case Open.Text(queue)   => queue.offer(Some(bytes)) *> endIfFinal(open, queue, isFinal).as(Chunk.empty)
-      case Open.Binary(queue) => queue.offer(Some(bytes)) *> endIfFinal(open, queue, isFinal).as(Chunk.empty)
+      case Open.Text(queue)   => offerPart(queue, bytes) *> endIfFinal(open, queue, isFinal).as(Chunk.empty)
+      case Open.Binary(queue) => offerPart(queue, bytes) *> endIfFinal(open, queue, isFinal).as(Chunk.empty)
       case Open.Idle          => ZIO.succeed(Chunk.single(ExceptionCaught(WebSocketError.UnexpectedContinuation)))
     }
 

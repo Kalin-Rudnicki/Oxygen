@@ -4,6 +4,7 @@ import oxygen.http.client.*
 import oxygen.http.core.*
 import oxygen.http.core.partial.ResponseCodecNoStatus
 import oxygen.http.model.internal.*
+import oxygen.http.websocket.*
 import oxygen.schema.AnySchemaT
 import zio.*
 import zio.http.{Client as _, *}
@@ -11,27 +12,34 @@ import zio.stream.*
 
 sealed trait DerivedClientEndpointImpl[In, +Out] {
 
-  protected val extras: Client.RequestExtras
-  protected val requestCodec: RequestCodec[In]
-
-  protected def makeOut(responseEffect: RIO[Scope, ReceivedResponse]): Out
-
-  final def send(in: In, client: Client): Out =
-    makeOut {
-      for {
-        rawResponse <- client.send(requestCodec.encode(in), extras)
-        response <- ReceivedResponse.fromResponse(rawResponse)
-      } yield response
-    }
+  def send(in: In, client: Client): Out
 
 }
 object DerivedClientEndpointImpl {
+
+  /** The plain-HTTP shape: send the encoded request, build the output from the received response. */
+  sealed trait FromResponse[In, +Out] extends DerivedClientEndpointImpl[In, Out] {
+
+    protected val extras: Client.RequestExtras
+    protected val requestCodec: RequestCodec[In]
+
+    protected def makeOut(responseEffect: RIO[Scope, ReceivedResponse]): Out
+
+    override final def send(in: In, client: Client): Out =
+      makeOut {
+        for {
+          rawResponse <- client.send(requestCodec.encode(in), extras)
+          response <- ReceivedResponse.fromResponse(rawResponse)
+        } yield response
+      }
+
+  }
 
   //////////////////////////////////////////////////////////////////////////////////////////////////////
   //      FromZIO
   //////////////////////////////////////////////////////////////////////////////////////////////////////
 
-  sealed trait FromZIO[In, R, E, A] extends DerivedClientEndpointImpl[In, ZIO[R, E, A]] {
+  sealed trait FromZIO[In, R, E, A] extends FromResponse[In, ZIO[R, E, A]] {
 
     protected val errorResponseCodec: ResponseCodec[E]
     protected val successResponseCodec: ResponseCodec[A]
@@ -78,7 +86,7 @@ object DerivedClientEndpointImpl {
       errorResponseCodec: ResponseCodec[E],
       schema: AnySchemaT[A],
       clientErrorHandler: ClientErrorHandler[E],
-  ) extends DerivedClientEndpointImpl[In, ServerSentEvents[E, A]] {
+  ) extends FromResponse[In, ServerSentEvents[E, A]] {
 
     private val sseResponseCodec: ResponseCodec[Stream[ResponseDecodingFailure, ServerSentEvent[A]]] =
       ResponseCodec.Standard(StatusCodes.Exact(Status.Ok), ResponseCodecNoStatus.sseBody(schema))
@@ -103,7 +111,7 @@ object DerivedClientEndpointImpl {
       errorResponseCodec: ResponseCodec[E],
       schema: AnySchemaT[A],
       clientErrorHandler: ClientErrorHandler[E],
-  ) extends DerivedClientEndpointImpl[In, LineStream[E, A]] {
+  ) extends FromResponse[In, LineStream[E, A]] {
 
     private val linesResponseCodec: ResponseCodec[Stream[ResponseDecodingFailure, A]] =
       ResponseCodec.Standard(StatusCodes.Exact(Status.Ok), ResponseCodecNoStatus.lineStreamBody(schema))
@@ -115,6 +123,27 @@ object DerivedClientEndpointImpl {
           stream <- handleResponse(response, errorResponseCodec, linesResponseCodec, clientErrorHandler)
         } yield stream.orDie // TODO (KR) : can we do better than dying here?
       }
+
+  }
+
+  //////////////////////////////////////////////////////////////////////////////////////////////////////
+  //      FromWebSocket
+  //////////////////////////////////////////////////////////////////////////////////////////////////////
+
+  /** Not a request/response: the encoded request is the handshake, and the output is a [[WebSocket.Client]] that connects on demand. */
+  final case class FromWebSocket[In, E, C, S](
+      extras: Client.RequestExtras,
+      requestCodec: RequestCodec[In],
+      errorCodec: WebSocketErrorCodec[E],
+      clientMsgCodec: WebSocketCodec[C],
+      serverMsgCodec: WebSocketCodec[S],
+  ) extends DerivedClientEndpointImpl[In, WebSocket[E, C, S]] {
+
+    override def send(in: In, client: Client): WebSocket[E, C, S] =
+      new WebSocket.Client[E, C, S](
+        WebSocketHub.connect[C, S](client, requestCodec.encode(in), extras, WebSocketHub.Config.default)(using clientMsgCodec, serverMsgCodec),
+        errorCodec.decode,
+      )
 
   }
 

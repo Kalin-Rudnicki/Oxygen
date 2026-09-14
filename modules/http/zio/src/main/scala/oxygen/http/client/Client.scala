@@ -9,6 +9,13 @@ trait Client {
 
   def send(request: SendRequest, extras: Client.RequestExtras): RIO[Scope, Response]
 
+  /**
+    * Open a websocket: `request` is the handshake (path / query / headers — its method and body are ignored, a
+    * handshake is always a bodiless GET), `app` the handler that owns the connection. The returned response is the
+    * handshake response (101, its headers carry e.g. the chosen sub-protocol).
+    */
+  def connect(request: SendRequest, app: WebSocketApp[Any], extras: Client.RequestExtras): RIO[Scope, Response]
+
 }
 object Client {
 
